@@ -165,6 +165,8 @@ class EngineSpeech:
     async def track_words(self, video: Path, audio: dict, language: str, duration: float | None,
                           progress: Callable[[float], Awaitable[None]]) -> list[Word]:
         """The caption pipeline's way: read the track once, cut it at quiet points, recognize window by window."""
+        if self.workdir is not None:
+            self.workdir.mkdir(parents=True, exist_ok=True)  # the data volume starts without it
         work = Path(tempfile.mkdtemp(prefix="sync-", dir=self.workdir))
         try:
             async def extracting(fraction: float) -> None:

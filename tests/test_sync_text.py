@@ -270,7 +270,8 @@ async def test_clip_reads_the_chosen_stream_at_the_requested_time(two_tone_video
 
 @needs_ffmpeg
 async def test_track_words_offsets_each_window_and_removes_its_work_files(two_tone_video, tmp_path):
-    speech, engines = stub_speech(workdir=tmp_path)
+    work = tmp_path / "sync-work"  # not there yet, as on a fresh data volume
+    speech, engines = stub_speech(workdir=work)
     progress = []
 
     async def note(fraction):
@@ -281,7 +282,7 @@ async def test_track_words_offsets_each_window_and_removes_its_work_files(two_to
     assert len(words) >= 3 and starts == sorted(starts) and starts[0] == pytest.approx(0.5)
     assert starts[-1] > 40  # later windows are offset by where they begin in the track
     assert progress[-1] == 1.0
-    assert not [p for p in tmp_path.iterdir() if p.name.startswith("sync-")]
+    assert not [p for p in work.iterdir() if p.name.startswith("sync-")]
 
 
 async def test_check_without_speech_services_is_an_error(tmp_path):
