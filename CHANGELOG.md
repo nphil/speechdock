@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.1 — 2026-12-05
+
+- Most-watched ranking counts shows again: Plex's watch history names a show only by `grandparentKey`, so 0.7.0 ranked films alone and skipped every show.
+
 ## 0.7.0 — 2026-12-05
 
 - **Subtitle sync.** SpeechDock now listens to a video's audio and checks every `.en.srt` (and a `.en.cc.srt` it did not write) against it: in sync, offset, drifting, cut, messy or for another video. Anime and foreign titles are checked by timing against the original-language audio; English-original titles by text against the English audio. New **Subtitles** page with counts per result, the spots measured, and Check / Fix / Undo per subtitle (`/api/subtitles/sync/...`).
