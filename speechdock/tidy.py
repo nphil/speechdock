@@ -546,14 +546,29 @@ class Journal:
     def log(self, **entry):
         self.entries.append({**entry, "at": time.strftime("%Y-%m-%dT%H:%M:%S")})
 
-    def stash(self, path: Path, reason: str) -> None:
+    def _quarantined(self, path: Path) -> Path:
         root = next(lib for lib in LIBRARIES if str(path).startswith(lib + "/"))
         dest = self.quarantine / root.strip("/") / str(path)[len(root) + 1:]
         dest.parent.mkdir(parents=True, exist_ok=True)
         if dest.exists():
             dest = dest.with_name(f"{dest.stem}.{int(time.time() * 1000)}{dest.suffix}")
+        return dest
+
+    def stash(self, path: Path, reason: str) -> None:
+        dest = self._quarantined(path)
         shutil.move(str(path), str(dest))
         self.log(op="move", src=str(path), dst=str(dest), reason=reason)
+
+    def copy_aside(self, path: Path) -> Path:
+        """Copy ``path`` into the quarantine and leave it in place; nothing is logged until ``replaced`` says the
+        original really was replaced (another tool is about to overwrite it)."""
+        dest = self._quarantined(path)
+        shutil.copy2(path, dest)
+        return dest
+
+    def replaced(self, path: Path, copy: Path, reason: str) -> None:
+        """Log that ``path`` was replaced and its original is the ``copy`` from ``copy_aside``: Undo moves it back."""
+        self.log(op="move", src=str(path), dst=str(copy), reason=reason)
 
     def write(self, path: Path, data: bytes, reason: str) -> None:
         tmp = path.with_name(f".{path.name}.speechdock.tmp")
@@ -562,6 +577,16 @@ class Journal:
         if path.exists():
             self.stash(path, "replaced: " + reason)
         os.replace(tmp, path)
+        self.log(op="create", path=str(path), sha256=hashlib.sha256(data).hexdigest(), reason=reason)
+
+    def adopt(self, path: Path, data: bytes, reason: str) -> None:
+        """Record a file another tool put at ``path`` (Bazarr's download) as created by this job, so Undo removes it
+        again; ``data`` replaces its content first when it differs (a re-timed copy)."""
+        if path.read_bytes() != data:
+            tmp = path.with_name(f".{path.name}.speechdock.tmp")
+            tmp.write_bytes(data)
+            os.chmod(tmp, 0o666)
+            os.replace(tmp, path)
         self.log(op="create", path=str(path), sha256=hashlib.sha256(data).hexdigest(), reason=reason)
 
     def rename(self, src: Path, dst: Path) -> None:

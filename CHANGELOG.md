@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.0 — 2026-12-05
+
+- **Subtitle sync.** SpeechDock now listens to a video's audio and checks every `.en.srt` (and a `.en.cc.srt` it did not write) against it: in sync, offset, drifting, cut, messy or for another video. Anime and foreign titles are checked by timing against the original-language audio; English-original titles by text against the English audio. New **Subtitles** page with counts per result, the spots measured, and Check / Fix / Undo per subtitle (`/api/subtitles/sync/...`).
+- A check is queued after every tidy-up, and a nightly sweep (default 03:00-08:00 server time) checks the rest of the library, most-watched titles first (Plex play counts over the last year; newest first without Plex). Unchanged, already-checked subtitles are never checked again. Checks run at the lowest queue priority. **Check most-watched now** queues the top titles immediately.
+- New setting `subtitle_sync`: off, report only (default) or fix. Fixing re-times or re-places lines and writes only a result that checks out at new spots, through the tidy-up's journal (original kept in quarantine, undoable). If that fails, up to 3 other Bazarr subtitles are tried (daily cap, default 20; failed downloads are blacklisted); then, for English-original audio, a subtitle is generated; otherwise the subtitle needs attention. Foreign speech is never translated.
+- Quarantined files are deleted after `quarantine_retention_days` (default 30). At most one ntfy summary a day lists newly needing attention subtitles.
+- Added the GPL-3.0 `LICENSE`. The sync check is adapted from Subarr (https://github.com/Jetring1992/Subarr, GPL-3.0).
+
 ## 0.6.8 — 2026-11-27
 
 - The Unraid template adds SpeechDock to the `users` group (100) so it can read group-readable media without running as root. On existing installs, append `--group-add=100` to Extra Parameters and apply; pulling the image alone does not change the saved template.

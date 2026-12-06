@@ -1,4 +1,4 @@
-export type Task = 'transcribe' | 'translate' | 'detect' | 'captions' | 'inspect' | 'prune' | 'tidy';
+export type Task = 'transcribe' | 'translate' | 'detect' | 'captions' | 'inspect' | 'prune' | 'tidy' | 'sync';
 export type JobStatus = 'queued' | 'running' | 'cancelling' | 'completed' | 'failed' | 'cancelled';
 export type CaptionOutcome = 'written' | 'matched_existing' | 'already_generated' | 'no_english_audio' | 'no_speech';
 export interface CaptionCandidate { source: 'embedded' | 'sidecar'; label: string; stream?: number; title?: string; file?: string; codec?: string; cues: number; agreement: number; precision: number; recall: number }
@@ -32,9 +32,24 @@ export interface Job {
   inspection?: Inspection | null;
   prune?: Pruning | { outcome: Pruning['outcome'] } | null;
   tidy?: Tidy | null;
+  sync?: SyncReport | null;
 }
-export interface Settings { engine_url: string; transcription_model: string; translation_model: string; detection_model: string; inference_timeout_seconds: number; connect_timeout_seconds: number; max_upload_mb: number; retention_days: number; default_language: string; auto_captions: boolean; auto_tidy: boolean }
+export interface Settings { engine_url: string; transcription_model: string; translation_model: string; detection_model: string; inference_timeout_seconds: number; connect_timeout_seconds: number; max_upload_mb: number; retention_days: number; default_language: string; auto_captions: boolean; auto_tidy: boolean; subtitle_sync: 'off' | 'report' | 'fix'; sync_window_start: string; sync_window_end: string; sync_bazarr_daily_cap: number; quarantine_retention_days: number }
 export interface Tidy { video?: string; anime?: boolean; written: string[]; renamed: [string, string][]; quarantined: string[]; pending: string[]; errors: string[]; notes?: string[]; plex_refreshed?: boolean }
+export type SyncStatus = 'in_sync' | 'fixed' | 'replaced' | 'generated' | 'out_of_sync' | 'attention' | 'review' | 'undone' | 'pending';
+export interface SyncSpot { t: number; status: string; mode: string | null; offset: number | null; note: string }
+export interface SyncVerdict { kind: string; detail: string; mode: string; offset?: number | null; slope?: number | null; segments?: [number, number][] | null; spots: SyncSpot[] }
+export interface SyncItem {
+  subtitle: string; video: string; kind: 'orig' | 'cc'; status: SyncStatus; detail: string; verdict: SyncVerdict | null; actions: string[];
+  job_id: string | null; checked_at: string | null; updated_at: string; unchanged?: boolean;
+}
+export interface SyncReport { video?: string; action?: string; skipped?: string; anime?: boolean; audio?: { index: number; language: string; codec: string | null } | null; items: SyncItem[]; journal?: unknown[]; plex_refreshed?: boolean }
+export interface SyncOverview {
+  mode: 'off' | 'report' | 'fix'; window: [string, string]; in_window: boolean; counts: Record<SyncStatus, number>; total: number;
+  queue: Record<string, number>; last_scan: { at: string; videos: number; subtitles: number; pending: number; removed: number } | null;
+  ranking: { at: string; titles: number } | null; bazarr_downloads_today: number; bazarr_daily_cap: number; plex: boolean; notifications: boolean;
+}
+export interface SyncQueued { queued: { path: string; job_id: string }[]; already_queued: { path: string; job_id: string }[]; rejected: { path: string; error: string }[] }
 export interface Download { id: string; status: string; received_bytes: number; total_bytes: number | null; progress: number | null; error: string | null }
 export interface Model { id: string; name: string; description: string; model_id: string; filename: string | null; size_bytes: number | null; sha256: string | null; multilingual: boolean; translation_capable: boolean; quality: string | null; speed: string | null; installed: boolean; verified: boolean; registered: boolean; read_only: boolean; download: Download | null; can_register: boolean; warning: string; runtime: string | null; architecture: string | null; format: string | null; source: string; source_host: string | null; source_filename: string | null; language_detection_capable: boolean; requires_language: boolean; checksum_status: string; runtime_ready: boolean; runtime_error: string | null }
 export interface ImportRequest { name: string; source: 'upload' | 'url'; url?: string; expected_sha256?: string; expected_size_bytes?: number; source_filename?: string }
@@ -86,5 +101,12 @@ export const api = {
   cancelJob: (id: string) => request<Job>(jobPath(id) + '/cancel', {method:'POST'}),
   deleteJob: (id: string) => request<{deleted: boolean}>(jobPath(id) + '?confirm=true', {method:'DELETE'}),
   resultUrl: (id: string, format: 'srt' | 'vtt' | 'txt') => jobPath(id) + '/result?format=' + format,
+  syncStatus: () => request<SyncOverview>('/api/subtitles/sync/status'),
+  syncList: (status: string, search: string, limit = 25, offset = 0) => { const q = new URLSearchParams({ limit: String(limit), offset: String(offset) }); if (status) q.set('status', status); if (search) q.set('search', search); return request<{ items: SyncItem[]; total: number }>('/api/subtitles/sync/list?' + q); },
+  syncCheck: (path: string, subtitle: string) => request<SyncQueued>('/api/subtitles/sync/check', json('POST', { path, subtitle })),
+  syncFix: (path: string, subtitle: string) => request<SyncQueued>('/api/subtitles/sync/fix', json('POST', { path, subtitle })),
+  syncUndo: (subtitle: string) => request<{ undone: number }>('/api/subtitles/sync/undo', json('POST', { subtitle })),
+  syncMostWatched: () => request<{ titles: { title: string; plays: number; queued: number }[]; queued: number }>('/api/subtitles/sync/most-watched', json('POST', {})),
+  syncScan: () => request<{ videos: number; subtitles: number; pending: number; removed: number }>('/api/subtitles/sync/scan', { method: 'POST' }),
   submitJob: (file: File, task: Task, language: string, model?: string) => { const form = new FormData(); form.set('file', file); form.set('task', task); form.set('language', language); if(model) form.set('model', model); return request<Job>('/api/jobs', {method:'POST',body:form}); }
 };

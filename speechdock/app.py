@@ -9,6 +9,7 @@ import shutil
 import wave
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlsplit, urlunsplit
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
@@ -30,6 +31,9 @@ from .captions import Ledger, attach_caption_routes, media, run_caption_job
 from .inspect import InspectError, clean_source, parse_detect, resolve_inspect_path, run_inspection
 from .notify import Notifier
 from .prune import PruneError, check_writable_root, parse_keep, run_prune
+from .sync_ledger import SyncLedger
+from .sync_schedule import SyncScheduler
+from .sync_service import TitleIndex, attach_sync_routes, run_sync_job
 from .tidy_service import attach_tidy_routes, job_failed, run_tidy_job
 from .watch import Watcher
 
@@ -74,6 +78,18 @@ class SettingsPatch(BaseModel):
     default_language: str | None = None
     auto_captions: bool | None = Field(default=None, strict=True)
     auto_tidy: bool | None = Field(default=None, strict=True)
+    subtitle_sync: Literal["off", "report", "fix"] | None = None
+    sync_window_start: str | None = None
+    sync_window_end: str | None = None
+    sync_bazarr_daily_cap: int | None = Field(default=None, ge=0, le=1000, strict=True)
+    quarantine_retention_days: int | None = Field(default=None, ge=1, le=3650, strict=True)
+
+    @field_validator("sync_window_start", "sync_window_end")
+    @classmethod
+    def valid_time(cls, value: str | None) -> str | None:
+        if value is not None and not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value):
+            raise ValueError("Use a time like 03:00")
+        return value
 
     @field_validator("engine_url")
     @classmethod
@@ -178,6 +194,11 @@ def make_processor(app: FastAPI, store: Store):
             return await run_prune(job=job, progress=progress)  # mkvmerge and ffmpeg only, no speech engine
         if job["task"] == "tidy":
             return await run_tidy_job(app, job, progress, DATA_DIR)  # ffmpeg and OCR only; may queue a caption job
+        if job["task"] == "sync":
+            async def engine_for(model: str) -> Engine:
+                found = await ready_model(app, model, "transcribe", make_wait(settings, waiting))
+                return Engine(settings, runtime=found["runtime"], architecture=found["architecture"], on_wait=waiting)
+            return await run_sync_job(app, job, progress, DATA_DIR, engine_for)  # listens to the audio; lowest priority
         if job["task"] == "inspect":
             gate_settings = {**settings, "engine_wait_seconds": min(float(settings.get("engine_wait_seconds", ENGINE_WAIT_SECONDS)), INSPECT_WAIT_SECONDS)}
 
@@ -261,6 +282,9 @@ async def lifespan(app: FastAPI):
     shutil.rmtree(DATA_DIR / "captions-work", ignore_errors=True)
     tidy.LIBRARIES = tuple(media.media_roots().values())
     app.state.notifier = Notifier()
+    app.state.sync_ledger = SyncLedger(store.db)
+    app.state.titles = TitleIndex()
+    shutil.rmtree(DATA_DIR / "sync-work", ignore_errors=True)
 
     async def failed(job: dict | None, message: str) -> None:
         await job_failed(app, job, message)
@@ -275,12 +299,15 @@ async def lifespan(app: FastAPI):
             return False
 
     app.state.watcher = Watcher(store, app.state.notifier, submit)
+    app.state.sync_scheduler = SyncScheduler(store, app.state.sync_ledger, app.state.ledger, jobs, app.state.notifier, DATA_DIR)
     await jobs.start()
     app.state.watcher.start()
+    app.state.sync_scheduler.start()
     try:
         async with alignment_lifespan(app):
             yield
     finally:
+        await app.state.sync_scheduler.stop()
         await app.state.watcher.stop()
         await jobs.close()
         await models.close()
@@ -291,6 +318,7 @@ app = FastAPI(title="SpeechDock", version=__version__, lifespan=lifespan)
 attach_alignment_routes(app)
 attach_caption_routes(app, model_for)
 attach_tidy_routes(app)
+attach_sync_routes(app)
 
 
 @app.exception_handler(RequestValidationError)

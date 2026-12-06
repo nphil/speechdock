@@ -24,6 +24,11 @@ DEFAULT_SETTINGS = {
     "default_language": "auto",
     "auto_captions": False,
     "auto_tidy": False,
+    "subtitle_sync": "report",  # off | report | fix
+    "sync_window_start": "03:00",  # server local time; the library sweep runs only inside this window
+    "sync_window_end": "08:00",
+    "sync_bazarr_daily_cap": 20,  # subtitles SpeechDock may download through Bazarr per day
+    "quarantine_retention_days": 30,
 }
 
 
@@ -78,7 +83,7 @@ class Store:
         if job["task"] == "captions":
             # The report lives in result_json; there is downloadable text only when captions were produced.
             job["result_available"] = job["status"] == "completed" and job["result_text"] is not None
-        if job["task"] in ("inspect", "prune", "tidy"):
+        if job["task"] in ("inspect", "prune", "tidy", "sync"):
             job["result_available"] = False  # the report is structured; there is nothing to download
         if internal:
             job["encode"] = bool(job["encode"])
@@ -106,6 +111,9 @@ class Store:
                 report = json.loads(result_json) if result_json else None
                 keys = ("written", "renamed", "quarantined", "pending", "errors")
                 job["tidy"] = report if detail else ({key: report.get(key) for key in keys} if report else None)
+            if job["task"] == "sync":
+                report = json.loads(result_json) if result_json else None
+                job["sync"] = report if detail else ({"items": [{"subtitle": item["subtitle"], "status": item["status"]} for item in report.get("items", [])]} if report else None)
         if not detail:
             job.pop("result_text")
         return job

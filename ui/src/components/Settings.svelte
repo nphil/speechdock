@@ -146,6 +146,22 @@
           <label class="toggle"><input type="checkbox" bind:checked={settings.auto_tidy} /><span><strong>Tidy subtitles of new downloads automatically</strong>Every 30 minutes SpeechDock asks Sonarr, Radarr and Bazarr what they imported or subtitled since the last look and tidies only those videos. Nothing is deleted: replaced and unwanted subtitle files move to the quarantine in SpeechDock's data folder.</span></label>
         </div>
       </section>
+      <section class="group" aria-labelledby="sync-heading">
+        <div class="group-intro"><h2 id="sync-heading">Subtitle sync</h2><p>SpeechDock listens to a video's audio at spots through the film and compares it with the English subtitle beside it. Results are on the Subtitles page.</p></div>
+        <div class="fields">
+          <label>When a subtitle is out of sync
+            <select bind:value={settings.subtitle_sync}>
+              <option value="off">Do not check subtitles</option>
+              <option value="report">Check and report only</option>
+              <option value="fix">Check and fix</option>
+            </select>
+            <span>Fixing re-times the subtitle, or tries Bazarr's other subtitles, or writes one from English audio. The original is kept in quarantine and every change can be undone.</span>
+          </label>
+          <div class="columns"><label>Nightly check starts<input type="time" required bind:value={settings.sync_window_start} /></label><label>Nightly check ends<input type="time" required bind:value={settings.sync_window_end} /></label></div>
+          <p class="muted">Every new or changed subtitle is checked soon after it is tidied. The rest of the library is checked only inside this window, most-watched titles first. Server time.</p>
+          <div class="columns"><label>Bazarr downloads <span>per day, at most</span><input type="number" required min="0" max="1000" step="1" bind:value={settings.sync_bazarr_daily_cap} /></label><label>Keep quarantined files <span>days</span><input type="number" required min="1" max="3650" step="1" bind:value={settings.quarantine_retention_days} /></label></div>
+        </div>
+      </section>
       <div class="save"><button class="primary" type="submit" disabled={saving}>{saving ? 'Saving…' : 'Save settings'}</button></div>
     </form>
   {/if}

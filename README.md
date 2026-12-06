@@ -222,6 +222,30 @@ curl https://speechdock.nateshome.net/api/subtitles/status            # sources,
 
 **Problem alerts.** With `SPDOCK_NTFY_URL`, `SPDOCK_NTFY_TOPIC` and a write-only token in `ntfy-token` in the data folder, every failed job (any task) and a source that stays unreachable for two hours send one ntfy alert; the same problem is repeated at most every six hours, with a count of what was held back, and a source sends one more message when it answers again.
 
+## Subtitle sync
+
+SpeechDock listens to a video's audio at spots through the film and compares what it hears with the English subtitle beside it, so a subtitle that is early, late, slowly drifting, cut at the wrong place or simply for another video is found. The **Subtitles** page shows the result for every subtitle: *In sync*, *Fixed*, *Replaced from Bazarr*, *Generated*, *Out of sync* (reporting only), *Needs attention*, *Needs review* and *Not checked yet*, with the spots that were measured, and **Check**, **Fix** and **Undo** per subtitle.
+
+- **What is checked.** Every `<video>.en.srt`, and `<video>.en.cc.srt` unless SpeechDock wrote it. Anime and foreign titles are checked in *timing* mode against the original-language audio (the title's original language comes from Sonarr/Radarr; a commentary track is never used); an English-original title is checked in *text* mode against the English audio.
+- **When.** A check is queued after every tidy-up. A nightly sweep (default 03:00-08:00, server time, Settings) checks the rest of the library, **most-watched titles first**: SpeechDock ranks titles by plays in the last 365 days from Plex's watch history (the Plex address and token are the ones Alignment uses; without Plex, the newest videos go first). A subtitle that was checked and has not changed (SHA-256 of the subtitle, size and modified time of the video) is never checked again. Checks run at the lowest queue priority, behind transcription, captions and tidy-ups. **Check most-watched now** queues the top titles at once, outside the window.
+- **Setting `subtitle_sync`** (Settings > Subtitle sync): *Do not check*, *Check and report only* (the default) or *Check and fix*. Fixing re-times the subtitle (shift, stretch, or each part separately) or re-places each line where it is spoken, and writes it only if the new timing checks out at other spots. Every change goes through the tidy-up's journal: the original is kept in `subtitle-quarantine` and **Undo** puts it back. Plex is refreshed for the folder. Read-only media is never written.
+- **Alternatives from Bazarr** (fix mode, `.en.srt`). If re-timing cannot fix a subtitle, SpeechDock tries up to 3 other subtitles Bazarr offers (never from the `embeddedsubtitles` or `whisperai` providers), listens to each, and keeps the first that is in sync or can be re-timed to be. Rejected downloads are blacklisted in Bazarr; if none works the original is put back. At most `sync_bazarr_daily_cap` downloads a day (default 20).
+- **Generating a subtitle** (fix mode). With English original audio and still no good subtitle, SpeechDock writes `.en.srt` from the audio with the dub caption pipeline, taking character names from the old subtitle. It never translates foreign speech: those subtitles are *Needs attention*.
+- **Quarantine.** SpeechDock's quarantined files are deleted after `quarantine_retention_days` (default 30).
+- **Alerts.** At most one ntfy message a day, after the window closes, lists the subtitles that newly need attention.
+
+```sh
+curl https://speechdock.nateshome.net/api/subtitles/sync/status                      # counts per result, queue, window
+curl 'https://speechdock.nateshome.net/api/subtitles/sync/list?status=attention'     # filters: status, search, limit, offset
+curl -X POST -H 'Content-Type: application/json' -d '{"path":"/plex-media/tv/Show/Season 1/Show - S01E01.mkv"}' \
+  https://speechdock.nateshome.net/api/subtitles/sync/check                          # or /fix; /check/batch takes {"paths": [...]}
+curl -X POST https://speechdock.nateshome.net/api/subtitles/sync/most-watched        # the top titles now
+curl -X POST -H 'Content-Type: application/json' -d '{"subtitle":"/plex-media/tv/Show/Season 1/Show - S01E01.en.srt"}' \
+  https://speechdock.nateshome.net/api/subtitles/sync/undo
+```
+
+The sync check is adapted from [Subarr](https://github.com/Jetring1992/Subarr) (GPL-3.0, commit 466e555): its way of measuring a subtitle against the audio, retiming it and asking Bazarr for alternatives. SpeechDock is released under the GPL-3.0 as well; see `LICENSE`.
+
 ## Processing and storage
 
 Speech work runs one job at a time with a bounded waiting queue. Uploads are spooled to disk and normalized in five-minute PCM blocks. Transcription and translation send every bounded non-digitally-silent window, including quiet dialogue and background audio; they do not discard samples on a speech-detector prediction. This can send substantially more audio to the model than VAD-only processing. The checksum-pinned CPU Silero detector is retained for language detection. Original movie offsets, including long openings, are preserved. Digital silence produces no subtitle cues; language detection reports when no speech is available. Recognition can still miss, mishear or hallucinate content. Cancellation takes effect at safe processing boundaries, not necessarily during an engine request.
