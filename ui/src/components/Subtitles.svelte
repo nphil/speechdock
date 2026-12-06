@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { api, type SyncItem, type SyncOverview, type SyncStatus } from '../api';
+  import { api, type SyncItem, type SyncOverview, type SyncStatus, type SyncWording, type WordingState } from '../api';
 
   const labels: Record<SyncStatus, string> = {
     in_sync: 'In sync', fixed: 'Fixed', replaced: 'Replaced from Bazarr', generated: 'Generated', out_of_sync: 'Out of sync',
@@ -14,6 +14,7 @@
   let items: SyncItem[] = [];
   let total = 0;
   let filter: SyncStatus | '' = '';
+  let edited = false;
   let search = '';
   let offset = 0;
   let loading = true;
@@ -28,6 +29,10 @@
   const name = (path: string) => (path.split('/').pop() ?? path).replace(/\.en(\.cc)?\.srt$/, '').replace(/\.[^.]+$/, '');
   const folder = (path: string) => path.split('/').slice(-4, -1).join(' / ');
   const clock = (seconds: number) => { const s = Math.round(seconds); const h = Math.floor(s / 3600); const m = Math.floor((s % 3600) / 60); return (h ? `${h}:${String(m).padStart(2, '0')}` : String(m)) + ':' + String(s % 60).padStart(2, '0'); };
+  const percent = (share: number) => `${Math.round(share * 100)}%`;
+  const wordingLabels: Record<WordingState, string> = { ok: 'Matches the speech', edited: 'Edited wording', matched: 'Matched to the speech', unchanged: 'Wording kept', partial: 'Partly matched' };
+  const wordingOf = (item: SyncItem): { state: WordingState; info: SyncWording } | null => item.wording_state && item.wording ? { state: item.wording_state, info: item.wording } : null;
+  const mergeable = (item: SyncItem) => (item.status === 'in_sync' || item.status === 'fixed') && !!item.wording_state && item.wording_state !== 'ok' && item.wording_state !== 'matched';
   const spotResult = (status: string) => status === 'ok' ? 'matches' : status === 'nospeech' ? 'no speech here' : status === 'nomatch' ? 'does not match' : 'unclear';
   $: counts = overview?.counts;
   $: shown = order.filter(status => status !== 'undone' || (counts?.undone ?? 0) > 0);
@@ -39,14 +44,15 @@
     try {
       const status = await api.syncStatus();
       if (!chosen) { chosen = true; filter = status.counts.attention > 0 ? 'attention' : ''; }
-      const list = await api.syncList(filter, search.trim(), pageSize, offset);
+      const list = await api.syncList(filter, search.trim(), pageSize, offset, edited ? 'edited' : '');
       if (disposed || mine !== requests) return;
       overview = status; items = list.items; total = list.total; error = '';
     } catch (reason) {
       if (!disposed && mine === requests) error = message(reason);
     } finally { if (!disposed && mine === requests) loading = false; }
   }
-  function choose(status: SyncStatus | '') { filter = status; offset = 0; void load(); }
+  function choose(status: SyncStatus | '') { filter = status; edited = false; offset = 0; void load(); }
+  function chooseEdited() { filter = ''; edited = true; offset = 0; void load(); }
   function find() { offset = 0; void load(); }
   function page(next: number) { offset = Math.max(0, next); void load(); }
 
@@ -57,6 +63,7 @@
   const queued = (result: { queued: unknown[]; already_queued: unknown[] }) => result.queued.length ? 'Queued. The result appears here when it has been checked.' : 'Already waiting in the queue.';
   const check = (item: SyncItem) => act('check' + item.subtitle, async () => queued(await api.syncCheck(item.video, item.subtitle)));
   const fix = (item: SyncItem) => act('fix' + item.subtitle, async () => queued(await api.syncFix(item.video, item.subtitle)));
+  const wording = (item: SyncItem) => act('wording' + item.subtitle, async () => queued(await api.syncWording(item.video, item.subtitle)));
   function undo(item: SyncItem) {
     if (!confirm(`Put back the subtitle as it was before SpeechDock changed it?\n\n${name(item.video)}`)) return;
     void act('undo' + item.subtitle, async () => { await api.syncUndo(item.subtitle); return 'Put back as it was.'; });
@@ -89,9 +96,12 @@
   {#if loading && !overview}<p class="muted" role="status">Loading…</p>
   {:else if overview}
     <div class="counts" role="group" aria-label="Filter by result">
-      <button type="button" class:selected={filter === ''} aria-pressed={filter === ''} onclick={() => choose('')}><strong>{overview.total}</strong><span>All subtitles</span></button>
+      <button type="button" class:selected={filter === '' && !edited} aria-pressed={filter === '' && !edited} onclick={() => choose('')}><strong>{overview.total}</strong><span>All subtitles</span></button>
+      {#if overview.wording.mode !== 'off'}
+        <button type="button" class:selected={edited} aria-pressed={edited} onclick={chooseEdited}><strong>{overview.wording.counts.edited + overview.wording.counts.partial}</strong><span>Edited wording</span></button>
+      {/if}
       {#each shown as status (status)}
-        <button type="button" class:selected={filter === status} class:alert={status === 'attention' && (counts?.[status] ?? 0) > 0} aria-pressed={filter === status} onclick={() => choose(status)}><strong>{counts?.[status] ?? 0}</strong><span>{labels[status]}</span></button>
+        <button type="button" class:selected={filter === status && !edited} class:alert={status === 'attention' && (counts?.[status] ?? 0) > 0} aria-pressed={filter === status && !edited} onclick={() => choose(status)}><strong>{counts?.[status] ?? 0}</strong><span>{labels[status]}</span></button>
       {/each}
     </div>
     <div class="toolbar">
@@ -115,6 +125,11 @@
             <span class="status s-{item.status}">{labels[item.status]}</span>
           </div>
           {#if item.detail}<p class="detail">{item.detail}</p>{/if}
+          {#if wordingOf(item)}
+            {@const w = wordingOf(item)!}
+            <p class="wording"><strong>{wordingLabels[w.state]}.</strong> {percent(w.info.heard)} of the spoken words are in the subtitle{w.info.extra >= 0.02 ? `; ${percent(w.info.extra)} of its words were not heard` : ''}.
+              {#if w.info.detail && (w.state === 'matched' || w.state === 'partial' || w.state === 'unchanged' || w.state === 'edited')}{w.info.detail}{/if}</p>
+          {/if}
           {#if item.actions.length}<ul class="actions-list">{#each item.actions as action}<li>{action}</li>{/each}</ul>{/if}
           {#if item.verdict?.spots?.length}
             <details>
@@ -128,7 +143,8 @@
           <div class="row-actions">
             <button type="button" class="secondary" onclick={() => check(item)} disabled={!!busy}>Check</button>
             {#if item.status !== 'in_sync' && item.status !== 'pending' && item.status !== 'review'}<button type="button" class="secondary" onclick={() => fix(item)} disabled={!!busy}>Fix</button>{/if}
-            {#if undoable.includes(item.status)}<button type="button" class="secondary danger" onclick={() => undo(item)} disabled={!!busy}>Undo</button>{/if}
+            {#if mergeable(item)}<button type="button" class="secondary" onclick={() => wording(item)} disabled={!!busy}>Match wording to speech</button>{/if}
+            {#if undoable.includes(item.status) || item.wording_state === 'matched' || item.wording_state === 'partial'}<button type="button" class="secondary danger" onclick={() => undo(item)} disabled={!!busy}>Undo</button>{/if}
             {#if item.job_id}<span class="muted">Changed by job {item.job_id.slice(0, 8)}</span>{/if}
           </div>
         </article>
@@ -163,6 +179,7 @@
   .where { color: var(--lu-ink-2); font-size: .8rem; overflow-wrap: anywhere; }
   .status { flex: none; font-size: .8rem; font-weight: 700; padding: .2rem .6rem; border-radius: 999px; border: 1px solid var(--lu-edge); color: var(--lu-ink); }
   .s-in_sync, .s-fixed, .s-replaced, .s-generated { color: var(--lu-positive); } .s-attention, .s-out_of_sync { color: var(--lu-danger); }
+  .wording { overflow-wrap: anywhere; line-height: 1.5; font-size: .88rem; color: var(--lu-ink-2); } .wording strong { color: var(--lu-ink); }
   .detail { overflow-wrap: anywhere; line-height: 1.5; font-size: .92rem; } .actions-list { margin: 0; padding-left: 1.1rem; color: var(--lu-ink-2); font-size: .85rem; overflow-wrap: anywhere; }
   summary { cursor: pointer; font-size: .85rem; font-weight: 700; } .table { overflow-x: auto; margin-top: .6rem; }
   table { border-collapse: collapse; width: 100%; font-size: .82rem; } th, td { text-align: left; padding: .35rem .6rem .35rem 0; border-bottom: 1px solid var(--lu-edge); vertical-align: top; } thead th { color: var(--lu-ink-2); font-weight: 600; }
