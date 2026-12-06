@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.5 — 2026-12-05
+
+- Dub captions (`.en.cc.srt`) are checked against the English audio by matching words, as intended; 0.7.0-0.7.4 checked them against the original-language audio with the timing-only method.
+- A dub caption heard in sync is also a timing reference for the translation of the same video, so anime with a release dub caption is confirmed, not left for review. Dub captions are checked first.
+- On start-up, dub captions checked the old way and unconfirmed timing-only readings are queued again once.
+
 ## 0.7.4 — 2026-12-05
 
 - A timing-only verdict (foreign audio, where only the speech pattern can be compared) is acted on only when a second reference agrees: SpeechDock's own dub caption of the same video, timed from its English audio. If the dub captions show the lines in place, the subtitle is in sync; without a second reference the finding is shown for review and nothing changes. On My Hero Academia the timing-only check had read one episode as 5 s late and three as drifting, while all four sat on the dub captions to within a second.
