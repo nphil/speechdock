@@ -89,8 +89,10 @@ async def most_watched(days: int = 365, *, transport: httpx.AsyncBaseTransport |
                 container = response.json()["MediaContainer"]
                 items = container.get("Metadata") or []
                 for item in items:
-                    if item.get("type") == "episode" and item.get("grandparentRatingKey"):
-                        key, title = str(item["grandparentRatingKey"]), item.get("grandparentTitle") or ""
+                    # Plex history gives a show only as grandparentKey "/library/metadata/<id>" (no grandparentRatingKey).
+                    show_key = str(item.get("grandparentKey") or "").rsplit("/", 1)[-1]
+                    if item.get("type") == "episode" and show_key:
+                        key, title = show_key, item.get("grandparentTitle") or ""
                     elif item.get("type") == "movie" and item.get("ratingKey"):
                         key, title = str(item["ratingKey"]), item.get("title") or ""
                     else:

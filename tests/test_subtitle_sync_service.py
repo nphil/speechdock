@@ -328,9 +328,10 @@ async def test_plex_ranks_titles_by_plays_in_the_last_year_and_falls_back_when_i
     def handler(request):
         seen.append(str(request.url))
         if request.url.path == "/status/sessions/history/all":
-            episodes = [{"type": "episode", "grandparentRatingKey": "1", "grandparentTitle": "Community"}] * 3
+            # The shape Plex 1.43 returns: grandparentKey only, grandparentRatingKey absent.
+            episodes = [{"type": "episode", "grandparentKey": "/library/metadata/1", "grandparentTitle": "Community"}] * 3
             return httpx.Response(200, json={"MediaContainer": {"totalSize": 5, "Metadata": episodes + [
-                {"type": "episode", "grandparentRatingKey": "2", "grandparentTitle": "Rick"},
+                {"type": "episode", "grandparentKey": "/library/metadata/2", "grandparentTitle": "Rick"},
                 {"type": "movie", "ratingKey": "3", "title": "Film"}]}})
         if request.url.path == "/library/metadata/1":
             return httpx.Response(200, json={"MediaContainer": {"Metadata": [{"Location": [{"path": "/data/tv/Community"}]}]}})
