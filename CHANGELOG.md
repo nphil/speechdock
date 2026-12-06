@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.4 — 2026-12-05
+
+- A timing-only verdict (foreign audio, where only the speech pattern can be compared) is acted on only when a second reference agrees: SpeechDock's own dub caption of the same video, timed from its English audio. If the dub captions show the lines in place, the subtitle is in sync; without a second reference the finding is shown for review and nothing changes. On My Hero Academia the timing-only check had read one episode as 5 s late and three as drifting, while all four sat on the dub captions to within a second.
+
 ## 0.7.3 — 2026-12-05
 
 - A sync check you ask for (Check in the Subtitles view, the API) and the check after a new import run before the library sweep and most-watched checks; they no longer wait behind thousands of queued library checks.

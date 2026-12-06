@@ -16,6 +16,7 @@ import os
 import shutil
 import tempfile
 import time
+import statistics
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -34,6 +35,7 @@ from .jobs import QueueFull
 from .languages import LANGUAGES, normalize_language
 from .sync_ledger import STATUSES, SyncLedger
 from .sync_schedule import eligible, in_window
+from .sync.measure import NOTICEABLE
 from .watch import Library, sources
 
 log = logging.getLogger("speechdock.sync")
@@ -47,6 +49,18 @@ def badly_off(verdict) -> bool:
     if verdict.kind == "mismatch":
         return True
     return any(s.offset is not None and abs(s.offset) >= REPLACE_FROM_SECONDS for s in verdict.spots if s.status == "ok")
+
+
+def dub_gap(cues, dub) -> tuple[float, float]:
+    """Typical gap between a subtitle's lines and the nearest dub-caption line (seconds), and the share of lines
+    within a second of it. Wording differs between a translation and a dub; when people speak does not."""
+    starts = [c.start_ms / 1000 for c in dub]
+    gaps = [d for d in (min((c.start_ms / 1000 - s for s in starts), key=abs) for c in cues) if abs(d) < 8] if starts else []
+    if len(gaps) < 20:
+        return 0.0, 0.0
+    gap = statistics.median(gaps)
+    return gap, sum(abs(d - gap) <= 1.0 for d in gaps) / len(gaps)
+
 
 MAX_BAZARR_TRIES = 3  # subtitles tried per file
 _CODES = {"eng": "en", "jpn": "ja", "kor": "ko", "fra": "fr", "fre": "fr", "deu": "de", "ger": "de", "spa": "es", "ita": "it",
@@ -281,11 +295,31 @@ class Run:
         self.ledger.record(self.video, subtitle, kind, status, detail, verdict=verdict, actions=actions, job_id=self.job["id"] if changed else None)
         return self.item(subtitle, kind, status, detail, verdict, actions)
 
+    def confirm_timing(self, subtitle: Path, verdict):
+        """A timing-only verdict (foreign audio: speech pattern against subtitle pattern) is acted on only when a
+        second reference agrees. It misfires on dense anime dialogue: My Hero Academia S06E21 read "5 s late" while
+        its lines sat on the English dub's to within a second. The reference is SpeechDock's own dub caption, timed
+        from the English audio of the same video."""
+        if verdict.mode != "timing" or verdict.kind in ("in_sync", "review"):
+            return verdict
+        dub = self.video.with_name(self.video.stem + ".en.cc.srt")
+        if dub != subtitle and self.app.state.ledger.is_owned(dub):
+            gap, share = dub_gap(parse_subtitle(subtitle.read_bytes()), parse_subtitle(dub.read_bytes()))
+            if share >= 0.6:
+                if abs(gap) <= NOTICEABLE:
+                    return dataclasses.replace(verdict, kind="in_sync", detail=f"In sync with the English dub captions' timing "
+                                               f"(typical gap {gap:+.2f}s); the timing-only check had read: {verdict.detail}")
+                if verdict.kind == "offset" and verdict.offset is not None and abs(verdict.offset - gap) <= 0.5:
+                    return dataclasses.replace(verdict, detail=f"{verdict.detail} The dub captions agree ({gap:+.2f}s).")
+        return dataclasses.replace(verdict, kind="review", detail=f"The timing-only check read: {verdict.detail} No second "
+                                   "reference confirms it, so nothing was changed.")
+
     async def one(self, subtitle: Path, kind: str, stored: dict | None) -> dict:
         if stored is not None:
             verdict = verdict_from(stored["verdict"])  # found out of sync while only reporting; now it is to be fixed
         else:
             verdict = await self.check(subtitle)
+        verdict = self.confirm_timing(subtitle, verdict)  # small files; the caption ledger is used from this thread
         data = dataclasses.asdict(verdict)
         if verdict.kind == "in_sync":
             return await asyncio.to_thread(self.done, subtitle, kind, "in_sync", verdict.detail, data, [])

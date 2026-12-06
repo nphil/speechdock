@@ -15,6 +15,7 @@ import speechdock.sync as sync
 from speechdock import plex, tidy
 from speechdock.app import SettingsPatch
 from speechdock.captions import Ledger, media
+from speechdock.captions.ledger import digest
 from speechdock.jobs import JobManager
 from speechdock.store import Store
 from speechdock.sync import Repair, SyncVerdict
@@ -33,7 +34,7 @@ def audio(index, language, default=False, title=""):
 
 
 def verdict(kind, detail="x"):
-    return SyncVerdict(kind, detail, "timing")
+    return SyncVerdict(kind, detail, "text")
 
 
 class Titles:
@@ -147,7 +148,7 @@ def spots(*offsets):
 
 async def test_a_repair_that_does_not_check_out_is_never_written(lab):
     lab.settings(subtitle_sync="fix")
-    lab.check_result = lambda subtitle: SyncVerdict("drift", "x", "timing", spots=spots(0.1, -0.9, -1.7))
+    lab.check_result = lambda subtitle: SyncVerdict("drift", "x", "text", spots=spots(0.1, -0.9, -1.7))
     lab.repair_result = lambda subtitle, found: Repair(GOOD, "stretch", verdict("offset"), "did not check out")
     result = await lab.run()
     assert lab.sub.read_text() == ORIGINAL and result["items"][0]["status"] == "attention"  # foreign audio: no generating either
@@ -163,6 +164,44 @@ async def test_a_slightly_off_subtitle_that_cannot_be_retimed_is_kept_not_replac
     result = await lab.run()
     assert lab.sub.read_text() == ORIGINAL and bazarr.downloads() == [] and result["journal"] == []
     assert result["items"][0]["status"] == "attention" and "kept as it is" in result["items"][0]["detail"]
+
+
+def timed(shift=0.0, n=40):
+    stamp = lambda t: f"00:{int(t // 60):02d}:{t % 60:06.3f}".replace(".", ",")
+    return "".join(f"{i + 1}\n{stamp(10 * i + 5 + shift)} --> {stamp(10 * i + 7 + shift)}\nLine {i}\n\n" for i in range(n))
+
+
+def own_dub(lab, shift=0.0):
+    dub = lab.video.with_name(lab.video.stem + ".en.cc.srt")
+    dub.write_text(timed(shift))
+    lab.app.state.ledger.record(lab.video, "written", {}, sidecar=dub, sha256=digest(dub))
+
+
+async def test_a_timing_only_reading_the_dub_captions_contradict_is_in_sync(lab):
+    # My Hero Academia S06E21: the timing-only check read "5 s late"; the lines sat on the dub's.
+    lab.settings(subtitle_sync="fix")
+    lab.sub.write_text(timed())
+    own_dub(lab, 0.1)
+    lab.check_result = lambda subtitle: SyncVerdict("offset", "5 s late", "timing", 5.0)
+    result = await lab.run()
+    assert result["items"][0]["status"] == "in_sync" and lab.repairs == [] and result["journal"] == []
+
+
+async def test_a_timing_only_reading_with_no_second_reference_changes_nothing(lab):
+    lab.settings(subtitle_sync="fix")
+    lab.check_result = lambda subtitle: SyncVerdict("offset", "5 s late", "timing", 5.0)
+    result = await lab.run()
+    assert result["items"][0]["status"] == "review" and lab.repairs == [] and lab.sub.read_text() == ORIGINAL
+
+
+async def test_a_timing_only_offset_the_dub_captions_confirm_is_fixed(lab):
+    lab.settings(subtitle_sync="fix")
+    lab.sub.write_text(timed(2.0))
+    own_dub(lab)
+    lab.check_result = lambda subtitle: SyncVerdict("offset", "2 s late", "timing", 2.1)
+    lab.repair_result = lambda subtitle, found: Repair(GOOD, "shift", verdict("in_sync"), "Shifted every line.")
+    result = await lab.run()
+    assert result["items"][0]["status"] == "fixed" and lab.sub.read_text() == GOOD
 
 
 async def test_reporting_changes_nothing_and_fixing_later_reuses_what_was_heard(lab):
