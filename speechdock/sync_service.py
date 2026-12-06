@@ -38,6 +38,16 @@ from .watch import Library, sources
 
 log = logging.getLogger("speechdock.sync")
 FIXABLE = ("offset", "drift", "cut", "messy")
+REPLACE_FROM_SECONDS = 1.0  # a subtitle is only thrown away (Bazarr, generated) when it is wrong or this far off
+
+
+def badly_off(verdict) -> bool:
+    """Worth replacing: the wrong episode/cut/language, or some line at least a second away from its speech.
+    Smaller gaps that re-timing could not fix are reported, never replaced or blacklisted in Bazarr."""
+    if verdict.kind == "mismatch":
+        return True
+    return any(s.offset is not None and abs(s.offset) >= REPLACE_FROM_SECONDS for s in verdict.spots if s.status == "ok")
+
 MAX_BAZARR_TRIES = 3  # subtitles tried per file
 _CODES = {"eng": "en", "jpn": "ja", "kor": "ko", "fra": "fr", "fre": "fr", "deu": "de", "ger": "de", "spa": "es", "ita": "it",
           "por": "pt", "rus": "ru", "zho": "zh", "chi": "zh", "cmn": "zh", "hin": "hi", "tha": "th", "ara": "ar", "nld": "nl",
@@ -306,6 +316,9 @@ class Run:
             actions.append(f"Re-timing did not work: {fixed.detail}")
         if kind != "orig":
             raise Attention("It could not be re-timed, and this subtitle is not one SpeechDock replaces.")
+        if not badly_off(verdict):
+            raise Attention("Slightly off, and re-timing did not check out, so the subtitle was kept as it is "
+                            "rather than replaced.")
         replaced = await self.from_bazarr(subtitle, actions)
         if replaced:
             return "replaced", replaced
