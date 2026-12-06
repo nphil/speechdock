@@ -87,18 +87,23 @@ class FakeSpeech:
         t1 = self.t0 + samples.size / RATE
         return [(max(s, self.t0) - self.t0, min(e, t1) - self.t0) for s, e, _ in self.script if e > self.t0 and s < t1]
 
-    async def transcribe(self, samples, language):
+    async def transcribe(self, samples, language, model=None):
         t1 = self.t0 + samples.size / RATE
         inside = [x for x in self.script if x[1] > self.t0 and x[0] < t1]
         words = [Word(w.start - self.t0, w.end - self.t0, w.text, w.prob)
                  for w in spoken_words(inside, self.rnd) if self.t0 <= w.start < t1]
         return Transcript(words, self.language, 0.99)
 
-    async def track_words(self, video, audio, language, duration, progress):
+    async def track_words(self, video, audio, language, duration, progress, model=None):
         self.track_calls += 1
         await progress(0.5)
         await progress(1.0)
         return spoken_words(self.script, self.rnd)
+
+    async def track_models(self, video, audio, language, duration, progress, models):
+        self.track_calls += 1
+        await progress(1.0)
+        return [spoken_words(self.script, self.rnd) for _ in models]
 
 
 async def fake_probe(path, timeout=180):

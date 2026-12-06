@@ -33,7 +33,7 @@ from .captions.pipeline import analyse
 from .captions.subtitles import parse_subtitle
 from .jobs import QueueFull
 from .languages import LANGUAGES, normalize_language
-from .sync_ledger import STATUSES, SyncLedger
+from .sync_ledger import STATUSES, WORDING_STATES, SyncLedger, wording_due
 from .sync_schedule import eligible, in_window
 from .sync.measure import NOTICEABLE
 from .watch import Library, sources
@@ -165,7 +165,7 @@ def verdict_from(data: dict):
     fields = {key: data.get(key) for key in ("kind", "detail", "mode", "offset", "slope")}
     segments = data.get("segments")
     return SyncVerdict(**fields, segments=[tuple(part) for part in segments] if segments else None,
-                       spots=[Spot(**spot) for spot in data.get("spots") or []])
+                       spots=[Spot(**spot) for spot in data.get("spots") or []], wording=data.get("wording"))
 
 
 def local_midnight_utc() -> str:
@@ -179,8 +179,9 @@ class Attention(Exception):
 class Run:
     """One sync job: the video, its audio choice, and what happens to each of its subtitles."""
 
-    def __init__(self, app: FastAPI, job: dict, progress, data_dir: Path, engine_for):
+    def __init__(self, app: FastAPI, job: dict, progress, data_dir: Path, engine_for, engine_for_short=None):
         self.app, self.job, self.progress, self.data_dir, self.engine_for = app, job, progress, data_dir, engine_for
+        self.engine_for_short = engine_for_short or engine_for  # the wording merge's models: a short wait for one that is not loaded
         self.store, self.ledger = app.state.store, app.state.sync_ledger
         self.request = job["request"]
         self.settings = self.store.get_settings()
@@ -191,7 +192,10 @@ class Run:
         self.audio_lang = "und"
         self.english: dict | None = None  # the English track, for dub captions
         self.fix = False
+        self.merge = False  # the wording merge runs after timing is settled
+        self.scoring = True
         self.speech = None
+        self.wording_speech = None
         self.part = (0.0, 1.0)
 
     # ------------------------------------------------------------------ calls into the checker
@@ -233,19 +237,28 @@ class Run:
         if self.job["source"] == "sweep" and not in_window(datetime.now(), settings["sync_window_start"], settings["sync_window_end"]):
             return {"result_json": {**result, "skipped": "Outside the nightly window; it is checked on a later night."}, "duration_seconds": None}
         self.fix = action == "fix" or (action == "auto" and mode == "fix")
+        wmode = settings["subtitle_wording"]
+        self.scoring = wmode != "off" or action == "wording"
+        self.merge = action == "wording" or (action in ("auto", "fix") and wmode == "fix")
         # Dub captions first: one heard in sync becomes the timing reference for the translation (confirm_timing).
         subtitles = sorted(eligible(self.video, self.app.state.ledger), key=lambda item: item[1] != "cc")
         if request.get("subtitle"):
             subtitles = [(path, kind) for path, kind in subtitles if str(path) == request["subtitle"]]
             if not subtitles:
                 raise ValueError("That subtitle is not one SpeechDock checks")
-        manual = action in ("check", "fix") or bool(request.get("force"))
+        manual = action in ("check", "fix", "wording") or bool(request.get("force"))
         todo = []
         for subtitle, kind in subtitles:
             row = await asyncio.to_thread(self.ledger.get, subtitle)
             same = await asyncio.to_thread(self.ledger.unchanged, row, subtitle, self.video)
-            if same and not manual and not (self.fix and row["status"] == "out_of_sync"):
-                result["items"].append(self.item(subtitle, kind, row["status"], row["detail"], row["verdict"], row["actions"], unchanged=True))
+            if same and action == "wording" and row["wording_state"] == "matched":  # a merged file is merged once, until it changes
+                result["items"].append(self.item(subtitle, kind, row["status"], row["detail"], row["verdict"], row["actions"], unchanged=True,
+                                                 wording=(row["wording_state"], row["wording"])))
+                continue
+            due = same and action == "auto" and wording_due(row, float(settings["wording_bar"]), wmode == "fix", wmode != "off")
+            if same and not manual and not due and not (self.fix and row["status"] == "out_of_sync"):
+                result["items"].append(self.item(subtitle, kind, row["status"], row["detail"], row["verdict"], row["actions"], unchanged=True,
+                                                 wording=(row["wording_state"], row["wording"])))
                 continue
             todo.append((subtitle, kind, row if same and row["status"] == "out_of_sync" and not manual else None))
         await self.progress(0.02)
@@ -292,13 +305,67 @@ class Run:
         self.duration = probed["duration"]
 
     @staticmethod
-    def item(subtitle: Path, kind: str, status: str, detail: str, verdict, actions: list[str], *, unchanged: bool = False) -> dict:
+    def item(subtitle: Path, kind: str, status: str, detail: str, verdict, actions: list[str], *, unchanged: bool = False,
+             wording: tuple[str | None, dict | None] = (None, None)) -> dict:
         return {"subtitle": str(subtitle), "kind": kind, "status": status, "detail": detail, "verdict": verdict,
-                "actions": actions, "unchanged": unchanged}
+                "actions": actions, "unchanged": unchanged, "wording_state": wording[0], "wording": wording[1]}
 
-    def done(self, subtitle: Path, kind: str, status: str, detail: str, verdict, actions: list[str], *, changed: bool = False) -> dict:
-        self.ledger.record(self.video, subtitle, kind, status, detail, verdict=verdict, actions=actions, job_id=self.job["id"] if changed else None)
-        return self.item(subtitle, kind, status, detail, verdict, actions)
+    def done(self, subtitle: Path, kind: str, status: str, detail: str, verdict, actions: list[str], *, changed: bool = False,
+             wording: tuple[str | None, dict | None] = (None, None)) -> dict:
+        self.ledger.record(self.video, subtitle, kind, status, detail, verdict=verdict, actions=actions, job_id=self.job["id"] if changed else None,
+                           wording_state=wording[0], wording=wording[1])
+        return self.item(subtitle, kind, status, detail, verdict, actions, wording=wording)
+
+    # ------------------------------------------------------------------ subtitle wording
+    def score(self, verdict) -> tuple[str | None, dict | None]:
+        """The ledger's wording state and record for a verdict: ok at or above the bar, else edited; "" when nothing could be scored."""
+        if not self.scoring:
+            return None, None
+        found = getattr(verdict, "wording", None)
+        if verdict.mode != "text" or not found:
+            return "", None
+        return ("ok" if found["heard"] >= float(self.settings["wording_bar"]) else "edited"), dict(found)
+
+    def wording_engine(self):
+        from .sync import EngineSpeech
+        if self.wording_speech is None:
+            self.wording_speech = EngineSpeech(self.engine_for_short, workdir=self.data_dir / "sync-work")
+        return self.wording_speech
+
+    async def merge_wording(self, subtitle: Path, kind: str, verdict, actions: list[str]) -> tuple[str | None, dict | None, bool]:
+        """Merge what the speech models agree was said into an in-sync English subtitle. Returns (state, record, written)."""
+        from . import sync
+        state, record = self.score(verdict)
+        record = record or {}
+        kw = self._kw(kind)
+        if kw["audio_lang"] != "en":
+            return state, record, False
+        if not os.access(subtitle.parent, os.W_OK | os.X_OK):
+            return "edited", {**record, "attempted": True, "detail": "The media folder is read-only for SpeechDock, so the wording was not changed."}, False
+        settings = self.settings
+        try:
+            outcome = await sync.match_wording(
+                self.video, subtitle, verdict, audio=kw["audio"], second_model=settings["wording_second_model"],
+                third_model=settings["wording_third_model"], bar=float(settings["wording_bar"]), duration=self.duration,
+                progress=self._progress, speech=self.wording_engine())
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # the wording is a bonus: whatever goes wrong here must not undo the timing result
+            message = f"{type(exc).__name__}: {exc}"[:300]
+            log.warning("Wording merge of %s failed: %s", subtitle.name, message)
+            return "edited", {**record, "attempted": True, "detail": f"The wording could not be matched: {message}"}, False
+        if outcome.state is None:
+            return state, record, False
+        merged = {**record, **outcome.record, "detail": outcome.detail}
+        if "heard_after" in outcome.record and outcome.state in ("matched", "partial"):
+            merged["heard"], merged["extra"] = outcome.record["heard_after"], outcome.record.get("extra_after", merged.get("extra"))
+        if outcome.state in ("edited", "unchanged") and not outcome.record.get("retry"):
+            merged["attempted"] = True
+        wrote = bool(outcome.srt) and outcome.state in ("matched", "partial")
+        if wrote:
+            self.journal.write(subtitle, outcome.srt.encode("utf-8"), f"wording matched to the speech: {outcome.detail}")
+            actions.append(f"Matched the wording to the speech. {outcome.detail}")
+        return outcome.state, merged, wrote
 
     def confirm_timing(self, subtitle: Path, verdict):
         """A timing-only verdict (foreign audio: speech pattern against subtitle pattern) is acted on only when a
@@ -329,9 +396,14 @@ class Run:
         else:
             verdict = await self.check(subtitle, kind)
         verdict = self.confirm_timing(subtitle, verdict)  # small files; the caption ledger is used from this thread
-        data = dataclasses.asdict(verdict)
+        data = verdict.as_dict()
         if verdict.kind == "in_sync":
-            return await asyncio.to_thread(self.done, subtitle, kind, "in_sync", verdict.detail, data, [])
+            actions: list[str] = []
+            wording, wrote = self.score(verdict), False
+            if self.merge:
+                state, record, wrote = await self.merge_wording(subtitle, kind, verdict, actions)
+                wording = (state, record)
+            return await asyncio.to_thread(self.done, subtitle, kind, "in_sync", verdict.detail, data, actions, changed=wrote, wording=wording)
         if verdict.kind == "review":
             return await asyncio.to_thread(self.done, subtitle, kind, "review", verdict.detail, data, [])
         if not self.fix:
@@ -344,7 +416,11 @@ class Run:
         except Retry as exc:
             self.ledger.record(self.video, subtitle, kind, "pending", str(exc), verdict=data, actions=actions, job_id=self.job["id"] if exc.changed else None)
             return self.item(subtitle, kind, "pending", str(exc), data, actions)
-        return await asyncio.to_thread(self.done, subtitle, kind, status, detail, data, actions, changed=True)
+        wording = self.score(verdict) if status == "fixed" else (None, None)
+        if status == "fixed" and self.merge:
+            state, record, _ = await self.merge_wording(subtitle, kind, verdict, actions)
+            wording = (state, record)
+        return await asyncio.to_thread(self.done, subtitle, kind, status, detail, data, actions, changed=True, wording=wording)
 
     def dub_track_shifted(self, subtitle: Path, kind: str, verdict) -> float | None:
         """The gap, when a dub caption is far from the English audio while it agrees with the translation (a separate
@@ -581,8 +657,8 @@ class Retry(Exception):
         self.changed = changed
 
 
-async def run_sync_job(app: FastAPI, job: dict, progress, data_dir: Path, engine_for) -> dict:
-    return await Run(app, job, progress, data_dir, engine_for).run()
+async def run_sync_job(app: FastAPI, job: dict, progress, data_dir: Path, engine_for, engine_for_short=None) -> dict:
+    return await Run(app, job, progress, data_dir, engine_for, engine_for_short).run()
 
 
 # ---------------------------------------------------------------------------------------------- API
@@ -630,17 +706,21 @@ def attach_sync_routes(app: FastAPI) -> None:
         waiting = state.store.db.execute("SELECT status,COUNT(*) FROM jobs WHERE task='sync' AND status IN ('queued','running') GROUP BY status").fetchall()
         return {"mode": settings["subtitle_sync"], "window": [settings["sync_window_start"], settings["sync_window_end"]],
                 "in_window": in_window(datetime.now(), settings["sync_window_start"], settings["sync_window_end"]),
-                "counts": counts, "total": sum(counts.values()), "queue": {row[0]: row[1] for row in waiting},
+                "counts": counts, "total": sum(counts.values()),
+                "wording": {"mode": settings["subtitle_wording"], "bar": settings["wording_bar"], "counts": state.sync_ledger.wording_counts()}, "queue": {row[0]: row[1] for row in waiting},
                 "last_scan": state.sync_scheduler.last_scan, "ranking": state.sync_scheduler.last_ranking,
                 "bazarr_downloads_today": state.sync_ledger.bazarr_downloads_since(local_midnight_utc()),
                 "bazarr_daily_cap": settings["sync_bazarr_daily_cap"], "plex": plex._config() is not None,
                 "notifications": state.notifier.configured}
 
     @router.get("/list")
-    async def listing(request: Request, status: str | None = None, search: str | None = None, limit: int = 50, offset: int = 0):
+    async def listing(request: Request, status: str | None = None, search: str | None = None, limit: int = 50, offset: int = 0,
+                      wording: str | None = None):
         if status is not None and status not in STATUSES:
             raise HTTPException(422, "Unknown status")
-        return request.app.state.sync_ledger.listing(status, max(1, min(limit, 200)), max(0, offset), search)
+        if wording is not None and wording not in WORDING_STATES:
+            raise HTTPException(422, "Unknown wording state")
+        return request.app.state.sync_ledger.listing(status, max(1, min(limit, 200)), max(0, offset), search, wording)
 
     @router.post("/check", status_code=202)
     async def check_one(request: Request, body: SyncBody):
@@ -661,6 +741,19 @@ def attach_sync_routes(app: FastAPI) -> None:
         if result["rejected"]:
             raise HTTPException(422, result["rejected"][0]["error"])
         return result
+
+    @router.post("/wording", status_code=202)
+    async def wording_one(request: Request, body: SyncBody):
+        """Queue the wording merge of one video (or of just ``subtitle``), whatever the mode: the subtitle is checked, and
+        where independent speech models agree it left words out or worded them differently, it is corrected. Undo puts it back."""
+        result = await queue(request, [body.path], "wording", body.subtitle)
+        if result["rejected"]:
+            raise HTTPException(422, result["rejected"][0]["error"])
+        return result
+
+    @router.post("/wording/batch", status_code=202)
+    async def wording_batch(request: Request, body: SyncBatchBody):
+        return await queue(request, body.paths, "wording")
 
     @router.post("/most-watched", status_code=202)
     async def most_watched(request: Request, body: MostWatchedBody | None = None):

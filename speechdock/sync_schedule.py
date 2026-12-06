@@ -20,7 +20,7 @@ from . import plex
 from .captions import media
 from .captions.ledger import Ledger
 from .jobs import QueueFull
-from .sync_ledger import SyncLedger
+from .sync_ledger import SyncLedger, wording_due
 from .tidy import VIDEO_EXT
 
 log = logging.getLogger("speechdock.sync")
@@ -28,6 +28,7 @@ QUEUE_TARGET = 20  # sweep jobs kept waiting at a time
 TICK_SECONDS = 60
 SCAN_EVERY = 6 * 3600
 CLEANUP_EVERY = 6 * 3600
+UNSCORED_PER_NIGHT = 30  # videos checked before 0.8.0 (no wording score yet) looked at again per night, so the scoring spreads out
 NOW_TITLES = 10  # titles "Check most-watched now" queues
 
 
@@ -152,6 +153,7 @@ class SyncScheduler:
         self._night: str | None = None  # the date the current night's ranking and bookkeeping belong to
         self._ranking: Ranking | None = None
         self._tried: set[str] = set()
+        self._unscored = 0
         self.last_scan: dict | None = None
         self.last_ranking: dict | None = None
 
@@ -220,16 +222,30 @@ class SyncScheduler:
     async def sweep(self, *, fix: bool, night: str) -> int:
         """Top up the queue with the next videos to check; returns how many jobs were queued."""
         if self._night != night:
-            self._night, self._tried = night, set()
+            self._night, self._tried, self._unscored = night, set(), 0
             await self.rank()  # once a night
         waiting = self.jobs.store.db.execute("SELECT COUNT(*) FROM jobs WHERE status='queued' AND task='sync' AND source='sweep'").fetchone()[0]
         room = QUEUE_TARGET - waiting
         if room <= 0:
             return 0
         rows = self.ledger.pending() + (self.ledger.unfixed() if fix else [])
+        wording = self.store.get_settings()
+        unscored: set[str] = set()
+        if wording["subtitle_wording"] != "off":
+            # Subtitles in sync whose wording was never scored get one, a few per night; edited and half-merged ones are
+            # merged (or finished) when wording is on fix.
+            merging = wording["subtitle_wording"] == "fix"
+            for row in self.ledger.wording_candidates():
+                if wording_due(row, float(wording["wording_bar"]), merging, True):
+                    (unscored if row["wording_state"] is None else set()).add(row["video"])
+                    rows.append(row)
         videos = [Path(v) for v in dict.fromkeys(row["video"] for row in rows) if v not in self._tried]
         queued = 0
         for video in order(videos, self._ranking)[:room]:
+            if str(video) in unscored and str(video) not in {r["video"] for r in rows if r.get("wording_state") is not None}:
+                if self._unscored >= UNSCORED_PER_NIGHT:
+                    continue
+                self._unscored += 1
             self._tried.add(str(video))
             try:
                 queued += (await self.jobs.submit_sync(source="sweep", path=str(video), action="auto"))[1]

@@ -18,6 +18,7 @@ from .captions.ledger import fingerprint
 from .store import utcnow
 
 STATUSES = ("in_sync", "fixed", "replaced", "generated", "out_of_sync", "attention", "review", "undone", "pending")
+WORDING_STATES = ("ok", "edited", "matched", "unchanged", "partial")  # "" = checked, no wording score possible; NULL = not scored yet
 SETTLED = ("in_sync", "fixed", "replaced", "generated", "review", "undone")  # nothing more to do until something changes
 
 _SCHEMA = """
@@ -26,7 +27,7 @@ CREATE TABLE IF NOT EXISTS subtitle_sync (
     verdict TEXT, detail TEXT NOT NULL DEFAULT '', actions TEXT NOT NULL DEFAULT '[]',
     sub_sha256 TEXT, sub_size INTEGER, sub_mtime_ns INTEGER, video_size INTEGER, video_mtime_ns INTEGER,
     job_id TEXT, failures INTEGER NOT NULL DEFAULT 0, notified INTEGER NOT NULL DEFAULT 0,
-    checked_at TEXT, updated_at TEXT NOT NULL
+    checked_at TEXT, updated_at TEXT NOT NULL, wording_state TEXT, wording TEXT
 );
 CREATE INDEX IF NOT EXISTS subtitle_sync_status ON subtitle_sync(status);
 CREATE INDEX IF NOT EXISTS subtitle_sync_video ON subtitle_sync(video);
@@ -59,6 +60,9 @@ class SyncLedger:
         self.db.row_factory = sqlite3.Row
         self._lock = threading.RLock()
         self.db.executescript(_SCHEMA)
+        if "wording_state" not in {row[1] for row in self.db.execute("PRAGMA table_info(subtitle_sync)")}:
+            self.db.execute("ALTER TABLE subtitle_sync ADD COLUMN wording_state TEXT")  # 0.8.0: the subtitle wording score
+            self.db.execute("ALTER TABLE subtitle_sync ADD COLUMN wording TEXT")
         # 0.7.0-0.7.4 checked dub captions against the original-language audio (timing only) and left unconfirmed
         # timing-only readings for review: check both again now that dub captions are heard against the English dub.
         self.db.execute("UPDATE subtitle_sync SET status='pending' WHERE (kind='cc' AND json_extract(verdict,'$.mode')='timing') "
@@ -72,6 +76,7 @@ class SyncLedger:
         item = dict(row)
         item["verdict"] = json.loads(item["verdict"]) if item["verdict"] else None
         item["actions"] = json.loads(item["actions"])
+        item["wording"] = json.loads(item["wording"]) if item.get("wording") else None
         item["notified"] = bool(item["notified"])
         return item
 
@@ -111,7 +116,7 @@ class SyncLedger:
             self.db.execute(
                 "INSERT INTO subtitle_sync(subtitle,video,kind,status,updated_at) VALUES(?,?,?,'pending',?) "
                 "ON CONFLICT(subtitle) DO UPDATE SET video=excluded.video,kind=excluded.kind,status='pending',verdict=NULL,"
-                "detail='',actions='[]',job_id=NULL,failures=0,notified=0,updated_at=excluded.updated_at", (str(subtitle), str(video), kind, utcnow()))
+                "detail='',actions='[]',wording_state=NULL,wording=NULL,job_id=NULL,failures=0,notified=0,updated_at=excluded.updated_at", (str(subtitle), str(video), kind, utcnow()))
         return True
 
     @_locked
@@ -124,7 +129,8 @@ class SyncLedger:
 
     @_locked
     def record(self, video: Path, subtitle: Path, kind: str, status: str, detail: str, *, verdict: dict | None = None,
-               actions: list[str] | None = None, job_id: str | None = None, failures: int = 0) -> None:
+               actions: list[str] | None = None, job_id: str | None = None, failures: int = 0,
+               wording_state: str | None = None, wording: dict | None = None) -> None:
         """Record the result for a subtitle as it is on disk now (its hash and the video's fingerprint)."""
         try:
             sub_size, sub_mtime = fingerprint(subtitle)
@@ -136,15 +142,15 @@ class SyncLedger:
         with self.db:
             self.db.execute(
                 "INSERT INTO subtitle_sync(subtitle,video,kind,status,verdict,detail,actions,sub_sha256,sub_size,sub_mtime_ns,video_size,"
-                "video_mtime_ns,job_id,failures,notified,checked_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?) "
+                "video_mtime_ns,job_id,failures,notified,checked_at,updated_at,wording_state,wording) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?) "
                 "ON CONFLICT(subtitle) DO UPDATE SET video=excluded.video,kind=excluded.kind,status=excluded.status,verdict=excluded.verdict,"
                 "detail=excluded.detail,actions=excluded.actions,sub_sha256=excluded.sub_sha256,sub_size=excluded.sub_size,"
                 "sub_mtime_ns=excluded.sub_mtime_ns,video_size=excluded.video_size,video_mtime_ns=excluded.video_mtime_ns,"
                 "job_id=COALESCE(excluded.job_id,subtitle_sync.job_id),failures=excluded.failures,"
                 "notified=CASE WHEN excluded.status='attention' AND subtitle_sync.status='attention' THEN subtitle_sync.notified ELSE 0 END,"
-                "checked_at=excluded.checked_at,updated_at=excluded.updated_at",
+                "checked_at=excluded.checked_at,updated_at=excluded.updated_at,wording_state=excluded.wording_state,wording=excluded.wording",
                 (str(subtitle), str(video), kind, status, json.dumps(verdict) if verdict else None, detail, json.dumps(actions or []),
-                 sha, sub_size, sub_mtime, video_size, video_mtime, job_id, failures, now, now))
+                 sha, sub_size, sub_mtime, video_size, video_mtime, job_id, failures, now, now, wording_state, json.dumps(wording) if wording else None))
 
     @_locked
     def failed(self, video: Path, subtitle: Path, kind: str, detail: str, *, limit: int = 3) -> int:
@@ -173,7 +179,7 @@ class SyncLedger:
         except OSError:
             return
         with self.db:
-            self.db.execute("UPDATE subtitle_sync SET status='undone',detail=?,sub_sha256=?,sub_size=?,sub_mtime_ns=?,updated_at=? WHERE subtitle=?",
+            self.db.execute("UPDATE subtitle_sync SET status='undone',wording_state='',detail=?,sub_sha256=?,sub_size=?,sub_mtime_ns=?,updated_at=? WHERE subtitle=?",
                             (detail, sha, sub_size, sub_mtime, utcnow(), subtitle))
 
     @_locked
@@ -183,8 +189,27 @@ class SyncLedger:
         return found
 
     @_locked
-    def listing(self, status: str | None = None, limit: int = 50, offset: int = 0, search: str | None = None) -> dict:
+    def wording_counts(self) -> dict[str, int]:
+        found = {state: 0 for state in WORDING_STATES}
+        found.update({row[0]: row[1] for row in self.db.execute(
+            "SELECT wording_state,COUNT(*) FROM subtitle_sync WHERE wording_state IN ('ok','edited','matched','unchanged','partial') GROUP BY wording_state")})
+        return found
+
+    @_locked
+    def wording_candidates(self) -> list[dict]:
+        """Subtitles in sync that have no wording score yet, or whose wording is edited or half-merged (see ``wording_due``)."""
+        return [self._row(row) for row in self.db.execute(
+            "SELECT * FROM subtitle_sync WHERE status IN ('in_sync','fixed') AND (wording_state IS NULL OR wording_state IN ('edited','partial')) ORDER BY rowid")]
+
+    @_locked
+    def listing(self, status: str | None = None, limit: int = 50, offset: int = 0, search: str | None = None,
+                wording: str | None = None) -> dict:
         where, args = [], []
+        if wording == "edited":  # subtitles whose wording differs from the speech (including those half-merged)
+            where.append("wording_state IN ('edited','partial')")
+        elif wording:
+            where.append("wording_state=?")
+            args.append(wording)
         if status:
             where.append("status=?")
             args.append(status)
@@ -229,3 +254,23 @@ class SyncLedger:
     @_locked
     def bazarr_tried(self, video: Path) -> set[str]:
         return {row[0] for row in self.db.execute("SELECT candidate FROM sync_bazarr_downloads WHERE video=?", (str(video),))}
+
+
+WORDING_FLOOR = 0.75  # below this the subtitle is another script; nothing is merged into it
+
+
+def wording_due(row: dict, bar: float, merging: bool, scoring: bool) -> bool:
+    """Whether a settled row is worth looking at again for its wording. ``scoring``: wording is not off (unscored rows get a
+    score); ``merging``: fix mode (edited subtitles are merged, half-merged ones finished)."""
+    if row["status"] not in ("in_sync", "fixed"):
+        return False
+    state, record = row.get("wording_state"), row.get("wording") or {}
+    if state is None:
+        return scoring
+    if not merging:
+        return False
+    if state == "partial":
+        return True
+    if state == "edited":
+        return bool(record.get("retry")) or (not record.get("attempted") and WORDING_FLOOR <= record.get("heard", 0) < bar)
+    return False
