@@ -210,6 +210,18 @@ def test_the_third_vote_needs_parakeets_run_and_not_the_subtitles():
     assert not wording.third_confirms(plan, r, "we repaired the old radio today".split())
 
 
+def test_the_third_vote_looks_at_the_spot_not_at_the_same_word_elsewhere_in_the_clip():
+    lines = script()
+    cues = subtitle_of(lines, lambda k, t: "We mended the old radio today." if k == 3 else t)
+    p = voices(lines, {3: "We fixed the old radio today"})
+    plan = wording.plan_merge(cues, p, list(p))
+    r = plan.rewords[0]
+    # "mended" is said a moment later in the same clip: the swap at this spot still stands.
+    assert wording.third_confirms(plan, r, "we fixed the old radio today she mended it too".split())
+    # The third model heard the subtitle's word here and Parakeet's word elsewhere: not confirmed.
+    assert not wording.third_confirms(plan, r, "he fixed it and we mended the old radio today".split())
+
+
 # ---------------------------------------------------------------- the whole match
 class Voices:
     """The speech services: Parakeet and the second model hear ``p`` and ``w``, the third model hears ``third`` in clips."""

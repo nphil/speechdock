@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.1 — 2026-12-06
+
+- Verbatim merge: the third model's vote on a differently worded spot is read at that spot (the words together with the subtitle word before or after them), not anywhere in the clip. A correct rewording was left out whenever the subtitle's word happened to be said within the same few seconds.
+
 ## 0.8.0 — 2026-12-06
 
 - Subtitle wording score: every English subtitle checked against English audio is scored for how many of the clearly spoken words it contains and how many of its own words were not heard. The Subtitles page shows it, with an **Edited wording** count and filter; the sync ledger and API carry `wording_state` and `wording`.

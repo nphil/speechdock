@@ -344,9 +344,18 @@ def contains(haystack: list[str], needle: list[str]) -> bool:
 
 
 def third_confirms(plan: Plan, reword: Reword, heard: list[str]) -> bool:
-    """The third model's words for the clip hold Parakeet's run and not the subtitle's run."""
-    return (contains(heard, [h.norm for h in reword.words])
-            and not contains(heard, [t.norm for t in plan.tokens[reword.i1:reword.i2]]))
+    """The third model heard Parakeet's run, not the subtitle's, at this spot: both are looked for together with the
+    subtitle word before and/or after the run. Without that context a common word elsewhere in the clip decides (a
+    one-word swap was "not confirmed" whenever the subtitle's word occurred anywhere in the same few seconds)."""
+    ours = [h.norm for h in reword.words]
+    theirs = [t.norm for t in plan.tokens[reword.i1:reword.i2]]
+    before = [plan.tokens[reword.i1 - 1].norm] if reword.i1 > 0 else []
+    after = [plan.tokens[reword.i2].norm] if reword.i2 < len(plan.tokens) else []
+    for left, right in ((before, after), (before, []), ([], after)):
+        if (left or right) and contains(heard, left + ours + right):
+            return not contains(heard, left + theirs + right)
+    # The neighbours were heard differently: a run of two or more words is distinctive enough on its own.
+    return len(ours) >= 2 and contains(heard, ours) and not contains(heard, theirs)
 
 
 # ------------------------------------------------------------------------------------------------ applying
