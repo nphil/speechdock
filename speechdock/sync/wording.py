@@ -569,7 +569,7 @@ async def match(video: Path, subtitle: Path, verdict: SyncVerdict, *, audio: dic
     try:
         first, second = await speech.track_models(video, audio, "en", duration, lambda f: report(0.8 * f), [None, second_model])
     except (EngineError, asyncio.TimeoutError) as exc:
-        return Outcome("edited", "Waiting for the speech model; tried again another time.", record={"heard_before": heard, "error": str(exc)[:200]})
+        return Outcome("edited", "Waiting for the speech model; tried again another time.", record={"heard_before": heard, "error": str(exc)[:200], "retry": True})
     plan = await asyncio.to_thread(plan_merge, base, first, second)
     before = await asyncio.to_thread(track_score, sidecar, heard_tokens(first))
     record = {"base": label, "heard_before": (before or {}).get("heard", heard), "candidates": len(plan.rewords)}
@@ -589,7 +589,7 @@ async def match(video: Path, subtitle: Path, verdict: SyncVerdict, *, audio: dic
                     if third_confirms(plan, plan.rewords[k], tokens):
                         confirmed.append(plan.rewords[k])
                 await report(0.8 + 0.15 * (number + 1) / len(clips))
-        except (EngineError, asyncio.TimeoutError):
+        except (EngineError, asyncio.TimeoutError, ValueError):  # not loaded within the short wait, or not a model of this engine
             confirmed, state = [], "partial"
     elif plan.rewords:
         skipped = len(plan.rewords)
