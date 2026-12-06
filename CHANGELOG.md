@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.6 — 2026-12-05
+
+- A dub caption 10 s or more from the English audio while it agrees with the translation (a separate file) points at the English audio track, not the caption: it is reported as needing attention ("replace this download") and nothing is shifted. Seen on My Hero Academia S06E21 (39.6 s).
+
 ## 0.7.5 — 2026-12-05
 
 - Dub captions (`.en.cc.srt`) are checked against the English audio by matching words, as intended; 0.7.0-0.7.4 checked them against the original-language audio with the timing-only method.

@@ -346,10 +346,26 @@ class Run:
             return self.item(subtitle, kind, "pending", str(exc), data, actions)
         return await asyncio.to_thread(self.done, subtitle, kind, status, detail, data, actions, changed=True)
 
+    def dub_track_shifted(self, subtitle: Path, kind: str, verdict) -> float | None:
+        """The gap, when a dub caption is far from the English audio while it agrees with the translation (a separate
+        file): then the English track is what is off, not the caption (My Hero Academia S06E21: 39.6 s). None otherwise."""
+        if kind != "cc" or verdict.offset is None or abs(verdict.offset) < 10:
+            return None
+        orig = self.video.with_name(self.video.stem + ".en.srt")
+        if not orig.is_file():
+            return None
+        gap, share = dub_gap(parse_subtitle(orig.read_bytes()), parse_subtitle(subtitle.read_bytes()))
+        return verdict.offset if share >= 0.6 and abs(gap) <= 1.0 else None
+
     # ------------------------------------------------------------------ fixing
     async def fix_one(self, subtitle: Path, kind: str, verdict, actions: list[str]) -> tuple[str, str]:
         if not os.access(subtitle.parent, os.W_OK | os.X_OK):
             raise Attention("The media folder is read-only for SpeechDock, so nothing was changed.")
+        shifted = self.dub_track_shifted(subtitle, kind, verdict)
+        if shifted is not None:
+            raise Attention(f"The English audio track looks {abs(shifted):.0f}s out of step with the picture: the dub caption "
+                            "and the translation agree with each other but not with the English audio. Nothing was changed; "
+                            "replace this download.")
         if verdict.kind in FIXABLE:
             fixed = await self.repair(subtitle, verdict, kind)
             if fixed.srt and fixed.verified and fixed.verified.kind == "in_sync":

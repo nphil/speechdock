@@ -219,6 +219,20 @@ async def test_a_release_dub_caption_is_heard_against_the_english_audio_and_then
     assert lab.repairs == [] and result["journal"] == []
 
 
+async def test_a_dub_caption_far_from_the_english_audio_but_on_the_translation_flags_the_audio_not_the_caption(lab):
+    # My Hero Academia S06E21: the caption sat on the translation; the English track was 39.6 s off.
+    lab.settings(subtitle_sync="fix")
+    lab.sub.write_text(timed())
+    dub = lab.video.with_name(lab.video.stem + ".en.cc.srt")
+    dub.write_text(timed(0.1))
+    lab.check_result = lambda subtitle: (SyncVerdict("offset", "39.63s early", "text", -39.63) if subtitle == dub
+                                         else SyncVerdict("in_sync", "ok", "timing"))
+    result = await lab.run()
+    item = next(item for item in result["items"] if item["subtitle"] == str(dub))
+    assert item["status"] == "attention" and "replace this download" in item["detail"]
+    assert lab.repairs == [] and dub.read_text() == timed(0.1)
+
+
 async def test_reporting_changes_nothing_and_fixing_later_reuses_what_was_heard(lab):
     lab.check_result = lambda subtitle: verdict("offset")
     lab.repair_result = lambda subtitle, found: Repair(GOOD, "shift", verdict("in_sync"), "ok")
