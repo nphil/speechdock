@@ -417,6 +417,26 @@ async def test_most_watched_now_queues_outside_the_window_at_the_lowest_priority
     assert [path.split("/")[-2] for path in queued(night)] == ["Popular", "Popular"]
 
 
+async def test_a_check_someone_asked_for_runs_before_the_library_sweep(lab):
+    order = []
+
+    async def processor(job, path, progress):
+        order.append(job["source"])
+        return {"result_text": "", "result_json": {}}
+    manager = JobManager(lab.store, processor)
+    for n in range(3):
+        video = lab.folder / f"Show - S01E0{n + 2}.mkv"
+        video.write_bytes(b"video")
+        await manager.submit_sync(source="sweep" if n else "most-watched", path=f"/tv/Show/Season 1/{video.name}")
+    asked, _ = await manager.submit_sync(source="subtitles", path=VIDEO, action="check")
+    await manager.start()
+    try:
+        await manager.wait(asked["id"])
+    finally:
+        await manager.close()
+    assert order[0] == "subtitles"
+
+
 async def test_one_summary_a_day_after_the_window_closes_lists_new_attention_items(night):
     night.lab.settings(subtitle_sync="report")
     video = next(night.lab.tv.rglob("Popular - S01E01.mkv"))

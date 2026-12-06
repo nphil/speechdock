@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.3 — 2026-12-05
+
+- A sync check you ask for (Check in the Subtitles view, the API) and the check after a new import run before the library sweep and most-watched checks; they no longer wait behind thousands of queued library checks.
+
 ## 0.7.2 — 2026-12-05
 
 - A subtitle counts as in sync when its typical gap is under 0.3 s and at least three spots in four line up. One stray spot no longer flags a whole file: on Community this cleared 11 of 16 flags, all with typical gaps of 0.0-0.25 s, and kept the 5 real ones (0.5-1.7 s).

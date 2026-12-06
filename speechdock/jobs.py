@@ -324,7 +324,8 @@ class JobManager:
                 # Library work (dub captions, subtitle tidy-ups) runs after Bazarr requests, inspections and prunings,
                 # in the order it was queued, so a tidy-up queued behind a caption job sees its result. Subtitle sync
                 # checks come last of all.
-                row = self.store.db.execute("SELECT id FROM jobs WHERE status='queued' ORDER BY (CASE WHEN task='sync' THEN 2 WHEN task IN ('captions','tidy') THEN 1 ELSE 0 END), created_at, rowid LIMIT 1").fetchone()
+                # Library-wide sync work (sweep, most-watched) waits behind a check someone asked for or a new import.
+                row = self.store.db.execute("SELECT id FROM jobs WHERE status='queued' ORDER BY (CASE WHEN task='sync' AND source IN ('sweep','most-watched') THEN 3 WHEN task='sync' THEN 2 WHEN task IN ('captions','tidy') THEN 1 ELSE 0 END), created_at, rowid LIMIT 1").fetchone()
                 if row:
                     job_id = row[0]
                     with self.store.db:
