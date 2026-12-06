@@ -32,7 +32,7 @@ from difflib import SequenceMatcher
 import numpy as np
 
 from ..audio import RATE as SR
-from .model import Spot, SyncVerdict, Transcript
+from .model import Clip, Spot, SyncVerdict, Transcript
 from .subs import Subtitle, normalize
 
 log = logging.getLogger("speechdock.sync")
@@ -105,8 +105,8 @@ def anchors(duration, n, edge, phase=0.5):
 
 # ------------------------------------------------------------------ measuring one spot
 
-def match_text(words, cues, min_ratio=0.7):
-    """Match subtitle lines to the spoken words. Returns [(subtitle_time, spoken_time, ratio)]."""
+def match_cues(words, cues, min_ratio=0.7):
+    """Match subtitle lines to the spoken words. Returns [(cue, spoken_time, ratio)]."""
     toks, times = [], []
     for w in words:
         for t in normalize(w.text).split():
@@ -137,8 +137,13 @@ def match_text(words, cues, min_ratio=0.7):
         # the same line said twice in the clip ("No! No!"): ambiguous, skip it
         if any(r2 >= r - 0.1 and abs(i2 - i) > k for r2, i2 in scores[1:]):
             continue
-        out.append((c.start, times[i], r))
+        out.append((c, times[i], r))
     return out
+
+
+def match_text(words, cues, min_ratio=0.7):
+    """Match subtitle lines to the spoken words. Returns [(subtitle_time, spoken_time, ratio)]."""
+    return [(c.start, t, r) for c, t, r in match_cues(words, cues, min_ratio)]
 
 
 def window_offset_text(pairs, tol):
@@ -156,6 +161,55 @@ def window_offset_text(pairs, tol):
     if spread > max(0.5, tol * 1.5):
         return None
     return med, len(good), spread, keep
+
+
+# ------------------------------------------------------------------ the wording score
+
+CLEAR = 0.3  # a spoken word counts as clearly heard from this confidence on
+MIN_WORDING_WORDS = 30  # fewer clear words than this say nothing about a subtitle's wording
+
+
+def token_matches(heard: list[str], written: list[str]) -> int:
+    """How many of the heard words the written words contain, in order."""
+    if not heard or not written:
+        return 0
+    return sum(block.size for block in SequenceMatcher(None, heard, written, autojunk=False).get_matching_blocks())
+
+
+def clip_wording(clip: Clip, cues, cfg: "Config", tol: float) -> tuple[int, int, int, float] | None:
+    """(heard words the subtitle has, clear heard words, subtitle words, gap) inside the stretch of one clip between
+    its first and last matched subtitle line; None when the clip does not line up with the subtitle. Nothing outside
+    that stretch counts, so a line cut by the clip's edge cannot look like a missing or invented word."""
+    spoken = [x for x in clip.words if x.prob >= CLEAR]
+    near = [c for c in cues if clip.t - cfg.text_search <= c.start <= clip.t + clip.length + cfg.text_search]
+    found = match_cues(spoken, near)
+    res = window_offset_text([(c.start, t, r) for c, t, r in found], tol)
+    if not res:
+        return None
+    off, _, _, keep = res
+    kept = {round(p, 6) for p, _ in keep}
+    lines = [c for c, t, _ in found if round(t, 6) in kept]
+    lo, hi = min(kept), max(c.end for c in lines) - off
+    heard = [t for x in spoken if lo - 1e-3 <= x.start <= hi for t in normalize(x.text).split()]
+    written = [t for c in cues if lo - 0.5 <= c.start - off <= hi for t in normalize(c.plain).split()]
+    return token_matches(heard, written), len(heard), len(written), off
+
+
+def wording_of(clips: list[Clip], cues, cfg: "Config", tol: float) -> tuple[dict | None, list[float]]:
+    """The wording score of a subtitle over the clips a text-mode check recorded, and the gap found at each clip that
+    lines up: ``heard`` is the share of the clear spoken words the subtitle's lines contain in order, ``extra`` the
+    share of the subtitle's words (in the same stretches) that were not heard, ``words`` how many clear words it rests
+    on. The score is None when there are too few words to say anything."""
+    hit = heard = written = 0
+    gaps = []
+    for clip in clips:
+        counts = clip_wording(clip, cues, cfg, tol)
+        if counts:
+            hit, heard, written = hit + counts[0], heard + counts[1], written + counts[2]
+            gaps.append(counts[3])
+    if heard < MIN_WORDING_WORDS or not written:
+        return None, gaps
+    return {"heard": round(hit / heard, 3), "extra": round(1 - hit / written, 3), "words": heard}, gaps
 
 
 RATIOS = (1.0, 25 / 23.976, 23.976 / 25, 24 / 23.976, 23.976 / 24, 25 / 24, 24 / 25)
@@ -258,7 +312,7 @@ class Checker:
                 return await self.measure(t0)
             if tr.words:
                 words = [replace(x, start=x.start + t0, end=x.end + t0) for x in tr.words]
-                spoken = [x for x in words if x.prob >= 0.3]
+                spoken = [x for x in words if x.prob >= CLEAR]
                 if len(spoken) < 6:
                     return {**w, "status": "nospeech", "note": "too few clear words"}
                 pairs = match_text(spoken, in_range)
@@ -267,6 +321,7 @@ class Checker:
                     off, n, spread, keep = res
                     # the gap is measured where the matched lines are, not at the clip start
                     w["t"] = round(statistics.median(p for p, _ in keep), 1)
+                    w["clip"] = Clip(t0, length, words)
                     return {**w, "status": "ok", "mode": "text", "offset": round(off, 3), "n": n,
                             "pairs": [[round(p, 2), round(o, 3)] for p, o in keep],
                             "spread": round(spread, 3), "note": f"{n} lines matched"}
@@ -445,7 +500,9 @@ class Checker:
         modes = {w.get("mode") for w in self.windows if w.get("status") == "ok"}
         mode = "text" if modes == {"text"} else "timing" if modes == {"timing"} else ("text" if self.text_ok else "timing")
         spots = [Spot(w["t"], w["status"], w.get("mode"), w.get("offset"), w.get("note", "")) for w in self.windows]
-        return SyncVerdict(kind, detail, mode, offset, slope, segments, spots)
+        clips = [w["clip"] for w in self.windows if w.get("status") == "ok" and w.get("mode") == "text" and "clip" in w]
+        wording = wording_of(clips, self.cues, self.cfg, self.tol)[0] if mode == "text" and clips else None
+        return SyncVerdict(kind, detail, mode, offset, slope, segments, spots, wording, clips)
 
 
 NOTICEABLE = 0.3  # a typical gap smaller than this is not visible; single spots wobble by about this much

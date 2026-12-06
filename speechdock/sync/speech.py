@@ -60,15 +60,21 @@ class Speech(Protocol):
     async def clip(self, video: Path, audio: dict, start: float, length: float) -> np.ndarray | None:
         """Mono 16 kHz float32 samples of the chosen audio stream, or None when they cannot be read."""
 
-    async def transcribe(self, samples: np.ndarray, language: str | None) -> Transcript:
-        """Words heard in a clip, with times in seconds from its start. ``language`` None: not known, detect it."""
+    async def transcribe(self, samples: np.ndarray, language: str | None, model: str | None = None) -> Transcript:
+        """Words heard in a clip, with times in seconds from its start. ``language`` None: not known, detect it.
+        ``model``: a specific speech model instead of the usual one for the language."""
 
     async def vad(self, samples: np.ndarray) -> list[tuple[float, float]]:
         """Speech regions of a clip, in seconds from its start."""
 
     async def track_words(self, video: Path, audio: dict, language: str, duration: float | None,
-                          progress: Callable[[float], Awaitable[None]]) -> list[Word]:
-        """Every word of the whole audio track, with times in seconds from the start of the video."""
+                          progress: Callable[[float], Awaitable[None]], model: str | None = None) -> list[Word]:
+        """Every word of the whole audio track, with times in seconds from the start of the video. ``model``: a
+        specific speech model instead of the usual one for the language (word times are rough for non-Parakeet ones)."""
+
+    async def track_models(self, video: Path, audio: dict, language: str, duration: float | None,
+                           progress: Callable[[float], Awaitable[None]], models: list[str | None]) -> list[list[Word]]:
+        """The whole audio track recognized once per model (None: the usual one for the language), words timed."""
 
 
 def regions_from_probabilities(probabilities, hop: int = 512, min_silence: float = 0.3, pad: float = 0.1,
@@ -130,19 +136,19 @@ class EngineSpeech:
             raise media.MediaError(tool_failure("Could not read audio from the video", "ffmpeg", code, err))
         return np.frombuffer(out, dtype="<f4").astype(np.float32) if out else None
 
-    async def _words(self, wav: bytes, language: str) -> list[Word]:
-        model = self.parakeet_model if language == "en" else self.whisper_model
+    async def _words(self, wav: bytes, language: str, model: str | None = None) -> list[Word]:
+        model = model or (self.parakeet_model if language == "en" else self.whisper_model)
         found, _ = await (await self._engine(model)).transcribe_words(wav, model, language)
         return [Word(w.start, w.end, w.text, w.confidence) for w in found]
 
-    async def transcribe(self, samples: np.ndarray, language: str | None) -> Transcript:
+    async def transcribe(self, samples: np.ndarray, language: str | None, model: str | None = None) -> Transcript:
         wav = _wav(samples)
         probability = 1.0
         if not language:
             engine = await self._engine(self.whisper_model)
             detected = await engine.detect(wav, self.whisper_model)
             language, probability = detected["language_code"], detected.get("probability", 1.0)
-        return Transcript(await self._words(wav, language), language, probability)
+        return Transcript(await self._words(wav, language, model), language, probability)
 
     async def vad(self, samples: np.ndarray) -> list[tuple[float, float]]:
         if samples.size < RATE // 2:
@@ -163,8 +169,13 @@ class EngineSpeech:
         return regions_from_probabilities(probabilities)
 
     async def track_words(self, video: Path, audio: dict, language: str, duration: float | None,
-                          progress: Callable[[float], Awaitable[None]]) -> list[Word]:
-        """The caption pipeline's way: read the track once, cut it at quiet points, recognize window by window."""
+                          progress: Callable[[float], Awaitable[None]], model: str | None = None) -> list[Word]:
+        return (await self.track_models(video, audio, language, duration, progress, [model]))[0]
+
+    async def track_models(self, video: Path, audio: dict, language: str, duration: float | None,
+                           progress: Callable[[float], Awaitable[None]], models: list[str | None]) -> list[list[Word]]:
+        """The caption pipeline's way: read the track once, cut it at quiet points, recognize window by window, once
+        per model (None: the usual one for ``language``)."""
         if self.workdir is not None:
             self.workdir.mkdir(parents=True, exist_ok=True)  # the data volume starts without it
         work = Path(tempfile.mkdtemp(prefix="sync-", dir=self.workdir))
@@ -176,12 +187,17 @@ class EngineSpeech:
             if not pcm.stat().st_size:
                 raise media.MediaError("The audio stream contains no audio.")
             bounds = await asyncio.to_thread(windows.window_bounds, pcm)
-            words: list[Word] = []
-            for number, (begin, end) in enumerate(bounds, 1):
-                wav = await asyncio.to_thread(windows.read_window, pcm, begin, end)
-                offset = begin / RATE
-                words.extend(Word(w.start + offset, w.end + offset, w.text, w.prob) for w in await self._words(wav, language))
-                await progress(0.4 + 0.6 * number / len(bounds))
-            return words
+            results: list[list[Word]] = []
+            steps, done = len(bounds) * len(models), 0
+            for model in models:
+                words: list[Word] = []
+                for begin, end in bounds:
+                    wav = await asyncio.to_thread(windows.read_window, pcm, begin, end)
+                    offset = begin / RATE
+                    words.extend(Word(w.start + offset, w.end + offset, w.text, w.prob) for w in await self._words(wav, language, model))
+                    done += 1
+                    await progress(0.4 + 0.6 * done / steps)
+                results.append(words)
+            return results
         finally:
             shutil.rmtree(work, ignore_errors=True)

@@ -14,13 +14,13 @@ from functools import partial
 from pathlib import Path
 
 from ..captions import media
-from . import align, measure, subs
+from . import align, measure, subs, wording
 from .measure import Config
-from .model import Repair, Spot, SyncVerdict, Transcript, Word
+from .model import Clip, Repair, Spot, SyncVerdict, Transcript, Word
 from .speech import EngineSpeech, Speech, language_code
 
-__all__ = ["Config", "EngineSpeech", "Repair", "Speech", "Spot", "SyncVerdict", "Transcript", "Word", "check", "repair",
-           "use_speech"]
+__all__ = ["Clip", "Config", "EngineSpeech", "Repair", "Speech", "Spot", "SyncVerdict", "Transcript", "Word", "check", "match_wording",
+           "repair", "use_speech"]
 
 ANIME_DUB_TOLERANCE = 0.75  # an anime dub caption follows the dub loosely
 _speech: Speech | None = None
@@ -137,3 +137,16 @@ async def repair(video: Path, subtitle: Path, verdict: SyncVerdict, *, audio: di
               "cut": "Shifted each part of the subtitle separately.", "realign": "Placed each line where it is spoken."}[method]
     return Repair(fixed.dumps(), method, verified,
                   f"{detail} {verified.detail}" if good else f"{detail} But it did not check out: {verified.detail}")
+
+
+async def match_wording(video: Path, subtitle: Path, verdict: SyncVerdict, *, audio: dict, second_model: str, third_model: str = "",
+                        bar: float = wording.DEFAULT_BAR, duration: float | None = None,
+                        progress: Callable[[float], Awaitable[None] | None] | None = None, speech: Speech | None = None,
+                        config: Config | None = None) -> wording.Outcome:
+    """Merge what two or three speech models agree was said into an in-sync English subtitle (``wording.match``).
+
+    ``verdict`` is a text-mode check of ``subtitle`` (its recorded clips are the evidence). Nothing is written."""
+    async def reporting(fraction: float) -> None:
+        await _report(progress, fraction)
+    return await wording.match(video, subtitle, verdict, audio=audio, speech=_services(speech), second_model=second_model,
+                               third_model=third_model, bar=bar, config=config, duration=duration, progress=reporting)
