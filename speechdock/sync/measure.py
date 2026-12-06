@@ -329,8 +329,9 @@ class Checker:
         good = sorted(good, key=lambda w: w["t"])
         ts = np.array([w["t"] for w in good])
         os_ = np.array([w["offset"] for w in good])
-        if np.all(np.abs(os_) <= tol):
-            return self.verdict("in_sync", f"In sync: within {np.abs(os_).max():.2f}s at all {len(good)} spots.",
+        if np.all(np.abs(os_) <= tol) or close_enough(os_, tol):
+            return self.verdict("in_sync", f"In sync: typical gap {abs(float(np.median(os_))):.2f}s, "
+                                f"{int((np.abs(os_) <= tol).sum())} of {len(good)} spots within {tol:.2f}s.",
                                 offset=float(np.median(os_)))
         a, b = theil_sen(ts, os_)
         resid = os_ - (a + b * ts)
@@ -445,6 +446,17 @@ class Checker:
         mode = "text" if modes == {"text"} else "timing" if modes == {"timing"} else ("text" if self.text_ok else "timing")
         spots = [Spot(w["t"], w["status"], w.get("mode"), w.get("offset"), w.get("note", "")) for w in self.windows]
         return SyncVerdict(kind, detail, mode, offset, slope, segments, spots)
+
+
+NOTICEABLE = 0.3  # a typical gap smaller than this is not visible; single spots wobble by about this much
+
+
+def close_enough(offsets, tol) -> bool:
+    """In sync for a viewer: the typical gap is unnoticeable and at least three spots in four are within the
+    tolerance. One stray spot (a line spoken off-screen, a reworded line) must not mark a whole file out of sync:
+    on Community that alone flagged 11 of 110 episodes whose typical gap was 0.0-0.25 s."""
+    offsets = np.asarray(offsets, dtype=float)
+    return abs(float(np.median(offsets))) <= NOTICEABLE and float((np.abs(offsets) <= tol).mean()) >= 0.75
 
 
 def theil_sen(x, y):

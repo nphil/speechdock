@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.2 — 2026-12-05
+
+- A subtitle counts as in sync when its typical gap is under 0.3 s and at least three spots in four line up. One stray spot no longer flags a whole file: on Community this cleared 11 of 16 flags, all with typical gaps of 0.0-0.25 s, and kept the 5 real ones (0.5-1.7 s).
+- A subtitle is only replaced from Bazarr (or regenerated) when it is the wrong episode, cut or language, or some line is at least a second away from its speech. A slightly-off subtitle whose re-timing does not check out is kept and reported, never blacklisted in Bazarr.
+
 ## 0.7.1 — 2026-12-05
 
 - Most-watched ranking counts shows again: Plex's watch history names a show only by `grandparentKey`, so 0.7.0 ranked films alone and skipped every show.

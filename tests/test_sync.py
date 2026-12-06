@@ -195,3 +195,15 @@ def test_apply_fix_cut_keeps_part_boundaries():
     from speechdock.sync import SyncVerdict
     fixed = apply_fix(sub, SyncVerdict("cut", "", "text", 1.0, segments=[(0.0, 1.0), (150.0, 31.0)]))
     assert [round(c.start) for c in fixed.cues] == [9, 99, 169]
+
+
+@pytest.mark.parametrize("offsets,expected", [
+    ([0.124, -0.57, 0.059, 0.161, 0.13, 0.121, 0.065, 0.057], True),  # Community S02E17: one stray spot
+    ([-0.102, 0.112, -0.004, -0.152, -0.37], True),  # S01E01: 0.15 s of wobble, not a drift worth fixing
+    ([-0.543, -0.636, -0.414, -0.318, -0.474], False),  # S03E18: half a second early throughout
+    ([0.257, -0.19, -0.439, -0.536, -0.303], False),  # S03E02: drifts to 0.5 s early
+    ([0.051, -0.363, -0.561, -0.724, -0.114, -0.038, -0.331, -0.833, -0.135, -0.966], False),  # S06E12: wanders to 1 s
+])
+def test_small_wobble_is_in_sync_but_real_gaps_are_not(offsets, expected):
+    from speechdock.sync.measure import close_enough
+    assert close_enough(offsets, TOL) is expected

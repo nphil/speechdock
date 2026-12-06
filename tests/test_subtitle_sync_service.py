@@ -141,13 +141,28 @@ async def test_a_fix_is_written_through_the_journal_and_undo_puts_the_original_b
     assert tidy.undo(result["journal"]) and lab.sub.read_text() == ORIGINAL
 
 
+def spots(*offsets):
+    return [sync.Spot(60.0 * n, "ok", "text", offset, "") for n, offset in enumerate(offsets)]
+
+
 async def test_a_repair_that_does_not_check_out_is_never_written(lab):
     lab.settings(subtitle_sync="fix")
-    lab.check_result = lambda subtitle: verdict("drift")
+    lab.check_result = lambda subtitle: SyncVerdict("drift", "x", "timing", spots=spots(0.1, -0.9, -1.7))
     lab.repair_result = lambda subtitle, found: Repair(GOOD, "stretch", verdict("offset"), "did not check out")
     result = await lab.run()
     assert lab.sub.read_text() == ORIGINAL and result["items"][0]["status"] == "attention"  # foreign audio: no generating either
     assert "translate" in result["items"][0]["detail"] and result["journal"] == []
+
+
+async def test_a_slightly_off_subtitle_that_cannot_be_retimed_is_kept_not_replaced(lab, monkeypatch):
+    # Community S02E22's gaps: about half a second early, re-timing failing must not throw the subtitle away.
+    lab.settings(subtitle_sync="fix")
+    bazarr = Bazarr(lab, monkeypatch, [GOOD])
+    lab.check_result = lambda subtitle: SyncVerdict("cut", "x", "text", spots=spots(-0.41, -0.48, -0.10, -0.51, -0.50))
+    lab.repair_result = lambda subtitle, found: Repair(GOOD, "cut", verdict("messy"), "did not check out")
+    result = await lab.run()
+    assert lab.sub.read_text() == ORIGINAL and bazarr.downloads() == [] and result["journal"] == []
+    assert result["items"][0]["status"] == "attention" and "kept as it is" in result["items"][0]["detail"]
 
 
 async def test_reporting_changes_nothing_and_fixing_later_reuses_what_was_heard(lab):
