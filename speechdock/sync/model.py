@@ -1,7 +1,7 @@
 """Result types of the subtitle sync check, and the words a speech backend returns."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 
 
 @dataclass
@@ -23,6 +23,17 @@ class SyncVerdict:
     slope: float | None = None  # drift ratio
     segments: list[tuple[float, float]] | None = None  # (start_time, offset) parts for cut; start_time is subtitle time
     spots: list[Spot] = field(default_factory=list)
+    # Text mode only: how the subtitle's wording scored against the clear spoken words at the checked spots, e.g.
+    # {"heard": 0.90, "extra": 0.07, "words": 412}; None when there were too few words (or in timing mode).
+    wording: dict | None = None
+    # The words the check heard at each text-mode spot, kept in memory for the wording merge and never stored.
+    clips: list[Clip] = field(default_factory=list, repr=False, compare=False)
+
+    def as_dict(self) -> dict:
+        """The verdict as the ledger and the API keep it: everything but the recorded clips."""
+        data = asdict(replace(self, clips=[]))
+        del data["clips"]
+        return data
 
 
 @dataclass
@@ -39,6 +50,14 @@ class Word:
     end: float
     text: str
     prob: float = 1.0
+
+
+@dataclass
+class Clip:
+    """The words one text-mode spot heard (absolute video seconds, all confidences) and where the spot lies."""
+    t: float
+    length: float
+    words: list[Word]
 
 
 @dataclass
