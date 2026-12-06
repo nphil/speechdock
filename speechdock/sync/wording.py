@@ -391,7 +391,14 @@ def wrapped(old: str, new: str) -> str:
     if "<" in new or "{" in new or dialogue:
         return new
     flat = " ".join(new.split())
-    return "\n".join(rows) if (rows := wrap_lines(flat)) else new
+    if rows := wrap_lines(flat):
+        return "\n".join(rows)
+    if len(flat) <= MAX_LINE:
+        return flat
+    # it cannot fit two lines of the usual width: keep every word and let the lines run longer, as evenly as possible
+    words = flat.split(" ")
+    cut = min(range(1, len(words)), key=lambda k: max(len(" ".join(words[:k])), len(" ".join(words[k:])))) if len(words) > 1 else 0
+    return flat if not cut else " ".join(words[:cut]) + "\n" + " ".join(words[cut:])
 
 
 @dataclass
