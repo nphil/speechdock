@@ -1,14 +1,10 @@
 """Subtitle wording: how closely a human subtitle follows what is said, and a verbatim merge that repairs it.
 
 Subtitlers trim fillers, false starts and overlapping lines, and a recognizer is wrong about as often as a subtitle is
-edited, so a pure transcript is not better than the subtitle. The merge keeps the human subtitle and changes it only
-where independent recognizers agree against it:
-
-* a run of words the subtitle skipped is INSERTED when Parakeet and a second model both heard it in that place;
-* a run the subtitle words differently is REPLACED only when Parakeet and the second model agree and a third model,
-  asked about a short clip around the spot, agrees too and does not side with the subtitle.
-
-Subtitle words are never deleted, and lyrics, sound descriptions, speaker labels and positioned cues are never
+edited, so a pure transcript is not better than the subtitle. The merge keeps the human subtitle and only puts back
+words it skipped: a run of words is INSERTED when Parakeet and a second model both heard it in that place. It never
+rewords and never deletes: measured against a second human subtitle, recognizers agreeing against the subtitle's own
+words were wrong far more often than right. Lyrics, sound descriptions, speaker labels and positioned cues are never
 touched. Cue times never change. The functions up to ``apply`` are pure; ``match`` is the one async entry that does the
 listening.
 """
@@ -19,6 +15,7 @@ import logging
 import re
 import tempfile
 from bisect import bisect_left
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
@@ -27,34 +24,42 @@ from pathlib import Path
 import numpy as np
 
 from .. import tidy
-from ..captions import media, names
 from ..captions.cues import MAX_LINE, wrap_lines
-from ..engine import EngineError
+from ..engine import EngineError, EngineUnavailable
 from . import measure, subs
-from .model import Clip, SyncVerdict, Word
+from .model import SyncVerdict, Word
 from .speech import Speech
 
 log = logging.getLogger("speechdock.sync")
 
-DEFAULT_BAR = 0.97  # a subtitle holding this share of the spoken words is left alone
+DEFAULT_BAR = 0.95  # a subtitle holding this share of the spoken words is left alone
 FLOOR = 0.75  # below this the subtitle is not the same script: that is the mismatch path's business
 BASE_GAIN = 0.02  # an embedded track must beat the sidecar by this much to become the base text
 VALVE = 0.12  # more changes than this share of the base's words: not a near match, change nothing
 CHUNK_CUES = 60  # cues aligned at a time (keeps the alignment fast on long films)
 W_MARGIN = 4.0  # seconds of slack when looking up the second model's words (its word times are rough)
-MAX_GAP = 1.5  # an inserted word must lie within this many seconds of the cue it goes into
-MAX_REPLACE = 8  # longest run replaced at once
-CLIP_BEFORE, CLIP_AFTER = 3.0, 3.0  # the third model hears this much around a candidate
-CLIP_MAX = 28.0  # the engine's window bound
-THIRD_BUDGET = 480.0  # seconds of audio the third model may hear per video
+MAX_GAP = 1.5  # inserted words must be said within this many seconds of the cue they go into
+BOUND_GAP = 3.0  # ... or this many when punctuation ties them to a sentence of that cue
+MAX_REPLACE = 8  # longest run of the subtitle's words matched in another spelling
+ECHO = 3  # an insert made only of words the subtitle has within this many words of it is a false start or a moved word
+ANCHOR = 2  # words the subtitle and the recognizer must share on each side of words that are put in
+CLOSED_PAD = 0.3  # seconds around a cue that is never touched in which heard words count as that cue's
+MAX_INSERT = 8  # a longer run is a line the subtitle does not have at all: it needs a cue of its own, which is not made here
+MAX_CUE = 2 * MAX_LINE + 12  # characters a cue may hold after words are put in
+KEEP_BREAK = 3  # a changed line may run this many characters over the usual width before the cue is wrapped again
 
-TOKEN = re.compile(r"[^\W_]+(?:['’][^\W_]+)*", re.UNICODE)
+TOKEN = re.compile(r"[^\W_]+(?:['’][^\W_]+)*|&", re.UNICODE)  # "&" is the word "and"
 MARKUP = re.compile(r"<[^>]*>|\{[^}]*\}|\[[^\]]*\]|\([^)]*\)")
 LABEL = re.compile(r"^(\s*(?:-\s*)?)[A-Z][A-Z0-9 .'’-]{1,24}:\s*", re.MULTILINE)
 SENTENCE_END = re.compile(r"[.?!…]")
+SENTENCE_TAIL = frozenset(".?!…")
+TRAIL = re.compile(r"[^\s\w<{\[(]*")  # punctuation and closing quotes written straight after a word
 I_FORM = re.compile(r"^i(?:'(?:m|ll|ve|d))?$")
-FILLERS = frozenset("uh um er erm hm hmm mm mmm ah".split())
-OKAY = frozenset("okay ok k".split())
+FILLERS = frozenset("uh um er erm hm hmm mm mmm ah oh ooh aw aww ugh shh sh huh ha whoa eh".split())
+DETERMINERS = frozenset("a an the this that these those my your his her our their".split())
+DANGLING = frozenset("and but so or plus because 'cause cause if then well like".split())  # no sentence ends on these
+ALONE = DANGLING | DETERMINERS | frozenset(  # ... and none is one of these by itself
+    "i you he she it we they to of in on at for with is are was be do did have has can will would not just mr mrs ms dr".split())
 EXPAND = {
     "gonna": ["going", "to"], "wanna": ["want", "to"], "gotta": ["got", "to"], "cause": ["because"], "til": ["until"],
     "em": ["them"], "yall": ["you", "all"], "kinda": ["kind", "of"], "sorta": ["sort", "of"], "lemme": ["let", "me"],
@@ -85,37 +90,9 @@ def canon(tokens: list[str]) -> list[str]:
     return out
 
 
-def close_words(a: str, b: str) -> bool:
-    """Two words that are the same thing spelled differently: names, spelling variants, plural/tense, fillers."""
-    if a == b:
-        return True
-    if (a in FILLERS and b in FILLERS) or (a in OKAY and b in OKAY):
-        return True
-    shortest = min(len(a), len(b))
-    gap = names.distance(a, b)
-    if shortest >= 4 and gap <= 1:
-        return True
-    if shortest >= 7 and gap <= 2:
-        return True
-    skeleton = names.skeleton(a)
-    return shortest >= 4 and bool(skeleton) and skeleton == names.skeleton(b) and gap <= 3
-
-
-def equivalent(a: list[str], b: list[str]) -> bool:
-    """Whether two runs of words say the same thing, so the subtitle's form is kept."""
-    if a == b or any(ch.isdigit() for token in a + b for ch in token):
-        return True
-    if canon(a) == canon(b):
-        return True
-    joined = ["".join(run).replace("'", "") for run in (a, b)]
-    if joined[0] == joined[1] or close_words(*joined):
-        return True
-    return len(a) == len(b) and all(close_words(x, y) for x, y in zip(a, b))
-
-
 # ------------------------------------------------------------------------------------------------ tokens
 def norm(piece: str) -> str:
-    return piece.lower().replace("’", "'")
+    return "and" if piece == "&" else piece.lower().replace("’", "'")
 
 
 @dataclass
@@ -130,19 +107,29 @@ class Tok:
 
 @dataclass
 class Heard:
-    """A word a recognizer heard."""
+    """A word a recognizer heard. ``tail`` is the punctuation it wrote after the word (one of . ? ! … , or nothing);
+    ``opens`` says the word begins a sentence in the recognizer's own punctuation."""
     norm: str
     piece: str
     start: float
     end: float
     prob: float
+    tail: str = ""
+    opens: bool = False
+
+    @property
+    def closes(self) -> bool:
+        return self.tail in SENTENCE_TAIL
 
 
 def heard_tokens(words: list[Word]) -> list[Heard]:
-    out = []
+    out: list[Heard] = []
     for word in sorted(words, key=lambda w: w.start):
-        for match in TOKEN.finditer(word.text):
-            out.append(Heard(norm(match.group()), match.group(), word.start, word.end, word.prob))
+        found = list(TOKEN.finditer(word.text))
+        for n, match in enumerate(found):
+            rest = word.text[match.end():found[n + 1].start() if n + 1 < len(found) else len(word.text)]
+            tail = next((ch for ch in rest if ch in SENTENCE_TAIL), "," if "," in rest else "")
+            out.append(Heard(norm(match.group()), match.group(), word.start, word.end, word.prob, tail, not out or out[-1].closes))
     return out
 
 
@@ -224,33 +211,34 @@ def track_score(cues: list[tidy.Cue], heard: list[Heard]) -> dict | None:
 class Insert:
     before: int  # subtitle token index the words go in front of
     words: list[Heard]
-
-
-@dataclass
-class Reword:
-    i1: int  # subtitle tokens [i1, i2) become ``words``
-    i2: int
-    words: list[Heard]
-
-    @property
-    def start(self) -> float:
-        return self.words[0].start
-
-    @property
-    def end(self) -> float:
-        return self.words[-1].end
+    left: bool = True  # in the recognizer's punctuation the words carry on the sentence before them
+    right: bool = True  # ... and the sentence goes on after them
+    comma: bool = False  # the recognizer wrote a comma in front of them
+    lower_next: bool = False  # the recognizer wrote the subtitle's next word in lower case
 
 
 @dataclass
 class Plan:
     tokens: list[Tok]
     inserts: list[Insert] = field(default_factory=list)
-    rewords: list[Reword] = field(default_factory=list)  # candidates: Parakeet and the second model agree against the subtitle
 
     @property
     def share(self) -> float:
-        changed = sum(len(i.words) for i in self.inserts) + sum(r.i2 - r.i1 for r in self.rewords)
+        changed = sum(len(i.words) for i in self.inserts)
         return changed / max(1, len(self.tokens))
+
+
+def echoes(run: list[Heard], tokens: list[Tok], k: int) -> bool:
+    """The run only repeats what the subtitle has right beside it: a stutter, a line said twice, a restart ("a... an
+    array"), or a word the subtitle has a few words on (words are never deleted, so putting it in would double it).
+    Subtitlers cut these on purpose."""
+    words = [h.norm for h in run]
+    near = set(canon([t.norm for t in tokens[max(0, k - ECHO):k + ECHO]]))
+    if all(word in near for word in canon(words)):
+        return True
+    if words in ([t.norm for t in tokens[k:k + len(words)]], [t.norm for t in tokens[max(0, k - len(words)):k]]):
+        return True
+    return len(words) == 1 and words[0] in DETERMINERS and k < len(tokens) and tokens[k].norm in DETERMINERS
 
 
 def second_agrees(wmatch: list[int | None], j1: int, j2: int) -> bool:
@@ -271,6 +259,19 @@ def second_agrees(wmatch: list[int | None], j1: int, j2: int) -> bool:
     return ok_before or ok_after
 
 
+def same_inside(mine: list[str], heard: list[str]) -> tuple[int, int] | None:
+    """Where in ``heard`` the subtitle's own words are, spelled another way ("I'd" for "I would"), with skipped words
+    before or after them."""
+    if len(mine) > MAX_REPLACE or len(heard) > 2 * MAX_REPLACE:
+        return None
+    wanted = canon(mine)
+    for size in range(len(heard), 0, -1):
+        for a in range(len(heard) - size + 1):
+            if canon(heard[a:a + size]) == wanted:
+                return a, a + size
+    return None
+
+
 def plan_merge(cues: list[tidy.Cue], parakeet: list[Word], second: list[Word]) -> Plan:
     """Compare the subtitle with Parakeet's words and let the second model vote on every difference."""
     tokens = tokens_of(cues)
@@ -285,83 +286,52 @@ def plan_merge(cues: list[tidy.Cue], parakeet: list[Word], second: list[Word]) -
             for k in range(block.size):
                 wmatch[ja + block.a + k] = wa + block.b + k
         matcher = SequenceMatcher(None, [t.norm for t in tokens[chunk.s0:chunk.s1]], [h.norm for h in p[ja:jb]], autojunk=False)
-        for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-            if tag != "equal":
+        found = matcher.get_opcodes()
+
+        def firm(m: int, step: int) -> bool:
+            """The matched words on one side of a difference hold: two or more, or what lies beyond a single one only
+            adds words. Next to a spot where recognizer and subtitle part ways ("You promised" heard as "Do you
+            promise") half of a change would be left out."""
+            if not 0 <= m < len(found) or found[m][2] - found[m][1] >= ANCHOR:
+                return True
+            return not 0 <= m + step < len(found) or found[m + step][0] == "insert"
+
+        for n, (tag, i1, i2, j1, j2) in enumerate(found):
+            if tag != "equal" and firm(n - 1, -1) and firm(n + 1, 1):
                 ops.append((tag, chunk.s0 + i1, chunk.s0 + i2, ja + j1, ja + j2))
+    # what is said while a song line, a sign or a positioned cue is up belongs to that cue, which is never touched
+    closed = [(c.start / 1000 - CLOSED_PAD, c.end / 1000 + CLOSED_PAD) for c in cues if not mergeable(c)]
+
+    def insert(at: int, ja: int, jb: int) -> None:
+        run = p[ja:jb]
+        core = [h for h in run if h.norm not in FILLERS]
+        if not core or echoes(core, tokens, at):  # fillers, stutters and restarts: cut on purpose by subtitlers
+            return
+        if len(run) > MAX_INSERT or any(a <= h.start <= b for h in run for a, b in closed):
+            return
+        follows = jb < len(p) and at < len(tokens) and p[jb].norm == tokens[at].norm
+        plan.inserts.append(Insert(at, run, ja > 0 and not p[ja - 1].closes, jb < len(p) and not run[-1].closes,
+                                   ja > 0 and p[ja - 1].tail == ",", follows and p[jb].piece[0].islower()))
+
     for tag, i1, i2, j1, j2 in ops:
         run = p[j1:j2]
         if not run or any(h.prob < measure.CLEAR for h in run) or not second_agrees(wmatch, j1, j2):
             continue
         if tag == "insert":
-            if all(h.norm in FILLERS for h in run):
-                continue  # subtitlers cut fillers on purpose
-            plan.inserts.append(Insert(i1, run))
+            insert(i1, j1, j2)
         elif tag == "replace":
-            if j2 - j1 > MAX_REPLACE or i2 - i1 > MAX_REPLACE or len({t.cue for t in tokens[i1:i2]}) != 1:
+            mine, heard = [t.norm for t in tokens[i1:i2]], [h.norm for h in run]
+            if inside := same_inside(mine, heard):  # the subtitle's words in another spelling, with skipped ones around them
+                insert(i1, j1, j1 + inside[0])
+                insert(i2, j1 + inside[1], j2)
                 continue
-            if equivalent([t.norm for t in tokens[i1:i2]], [h.norm for h in run]):
-                continue
-            plan.rewords.append(Reword(i1, i2, run))
     return plan
-
-
-# ------------------------------------------------------------------------------------------------ the third vote
-@dataclass
-class ThirdClip:
-    start: float
-    end: float
-    rewords: list[int]  # indexes into plan.rewords
-
-
-def third_clips(rewords: list[Reword], budget: float = THIRD_BUDGET) -> tuple[list[ThirdClip], list[int]]:
-    """Short clips (3 s around each candidate, touching ones merged, none longer than the engine's window) in time
-    order, until ``budget`` seconds of audio are used; the candidates left over are returned as skipped."""
-    order = sorted(range(len(rewords)), key=lambda k: rewords[k].start)
-    clips: list[ThirdClip] = []
-    used, skipped = 0.0, []
-    for k in order:
-        a, b = max(0.0, rewords[k].start - CLIP_BEFORE), rewords[k].end + CLIP_AFTER
-        if clips and a <= clips[-1].end and max(b, clips[-1].end) - clips[-1].start <= CLIP_MAX:
-            grow = max(0.0, b - clips[-1].end)
-            if used + grow > budget:
-                skipped.append(k)
-                continue
-            clips[-1].end = max(b, clips[-1].end)
-            clips[-1].rewords.append(k)
-            used += grow
-        else:
-            if used + (b - a) > budget:
-                skipped.append(k)
-                continue
-            clips.append(ThirdClip(a, b, [k]))
-            used += b - a
-    return clips, skipped
-
-
-def contains(haystack: list[str], needle: list[str]) -> bool:
-    n = len(needle)
-    return n > 0 and any(haystack[i:i + n] == needle for i in range(len(haystack) - n + 1))
-
-
-def third_confirms(plan: Plan, reword: Reword, heard: list[str]) -> bool:
-    """The third model heard Parakeet's run, not the subtitle's, at this spot: both are looked for together with the
-    subtitle word before and/or after the run. Without that context a common word elsewhere in the clip decides (a
-    one-word swap was "not confirmed" whenever the subtitle's word occurred anywhere in the same few seconds)."""
-    ours = [h.norm for h in reword.words]
-    theirs = [t.norm for t in plan.tokens[reword.i1:reword.i2]]
-    before = [plan.tokens[reword.i1 - 1].norm] if reword.i1 > 0 else []
-    after = [plan.tokens[reword.i2].norm] if reword.i2 < len(plan.tokens) else []
-    for left, right in ((before, after), (before, []), ([], after)):
-        if (left or right) and contains(heard, left + ours + right):
-            return not contains(heard, left + theirs + right)
-    # The neighbours were heard differently: a run of two or more words is distinctive enough on its own.
-    return len(ours) >= 2 and contains(heard, ours) and not contains(heard, theirs)
 
 
 # ------------------------------------------------------------------------------------------------ applying
 def starts_sentence(plan: Plan, cues: list[tidy.Cue], k: int) -> bool:
     """Whether a word placed in front of subtitle token ``k`` begins a sentence."""
-    if k == 0:
+    if k == 0 or k >= len(plan.tokens):
         return True
     prev, token = plan.tokens[k - 1], plan.tokens[k]
     gap = cues[prev.cue].text[prev.b:] if prev.cue != token.cue else cues[token.cue].text[prev.b:token.a]
@@ -370,34 +340,53 @@ def starts_sentence(plan: Plan, cues: list[tidy.Cue], k: int) -> bool:
     return bool(SENTENCE_END.search(MARKUP.sub("", gap)))
 
 
-def case_book(plan: Plan, cues: list[tidy.Cue]) -> tuple[set[str], set[str]]:
-    """(words the subtitle capitalises mid-sentence: names, words it writes in lower case somewhere)."""
-    names_, lower = set(), set()
+def names_of(plan: Plan, cues: list[tidy.Cue]) -> set[str]:
+    """Names: the words the subtitle mostly capitalises in the middle of a sentence."""
+    capital, small = Counter(), Counter()
     for k, token in enumerate(plan.tokens):
         if token.piece[0].islower():
-            lower.add(token.norm)
+            small[token.norm] += 1
         elif token.piece[0].isupper() and not starts_sentence(plan, cues, k):
-            names_.add(token.norm)
-    return names_, lower
+            capital[token.norm] += 1
+    return {w for w, n in capital.items() if n > small[w]}
 
 
-def styled(piece: str, normed: str, sentence_start: bool, names_: set[str]) -> str:
-    """A recognizer's word as it is written inside a subtitle: lower case unless it starts a sentence, is "I" or is
-    a name the subtitle itself capitalises."""
-    if I_FORM.match(normed):
+def styled(word: Heard, capital: bool, names_: set[str]) -> str:
+    """A recognizer's word as it is written inside a subtitle: lower case unless it starts a sentence, is "I", is a
+    name the subtitle itself capitalises, or the recognizer capitalised it in the middle of a sentence."""
+    piece = word.piece
+    if I_FORM.match(word.norm):
         return "I" + piece[1:]
-    if sentence_start:
+    if capital:
         return piece[0].upper() + piece[1:]
-    if piece[0].isupper() and normed in names_:
+    if piece[0].isupper() and (word.norm in names_ or not word.opens):
         return piece
     return piece.lower() if not piece.isupper() or len(piece) == 1 else piece
 
 
+def written(ins: Insert, mode: str, names_: set[str], comma: bool = False) -> list[str]:
+    """The inserted words as text, one piece per word. Punctuation the recognizer wrote between them is kept; the
+    last word ends the sentence only when the run is a sentence of its own, and keeps its ``comma`` when asked."""
+    out = []
+    for n, word in enumerate(ins.words):
+        piece = styled(word, mode in ("head", "own") if n == 0 else ins.words[n - 1].closes, names_)
+        if n + 1 < len(ins.words):
+            piece += word.tail
+        elif mode == "own":
+            piece += word.tail if word.closes else "."
+        elif comma and word.tail == ",":
+            piece += ","
+        out.append(piece)
+    return out
+
+
 def wrapped(old: str, new: str) -> str:
-    """The changed cue text on at most two lines when that is possible without touching markup or dialogue dashes."""
+    """The changed cue text: its own line breaks when the lines still fit (a few characters over the usual width is
+    better than moving the break), otherwise on two lines when that is possible without touching markup or dialogue
+    dashes."""
     lines = new.split("\n")
     dialogue = len(lines) > 1 and all(line.lstrip().startswith("-") for line in lines if line.strip())
-    if "<" in new or "{" in new or dialogue:
+    if "<" in new or "{" in new or dialogue or (len(lines) <= 2 and max(map(len, lines)) <= MAX_LINE + KEEP_BREAK):
         return new
     flat = " ".join(new.split())
     if rows := wrap_lines(flat):
@@ -414,56 +403,50 @@ def wrapped(old: str, new: str) -> str:
 class Applied:
     cues: list[tidy.Cue]
     added: int = 0
-    reworded: int = 0
     inserts: list[Insert] = field(default_factory=list)  # the ones that were placed
-    rewords: list[Reword] = field(default_factory=list)  # the ones that were applied
 
 
-def apply(cues: list[tidy.Cue], plan: Plan, rewords: list[Reword]) -> Applied:
-    """The subtitle with the plan's inserts and the confirmed ``rewords`` written in; cue times are kept."""
+def apply(cues: list[tidy.Cue], plan: Plan) -> Applied:
+    """The subtitle with the plan's inserts written in; cue times are kept."""
     tokens = plan.tokens
-    names_, lower = case_book(plan, cues)
+    names_ = names_of(plan, cues)
     edits: dict[int, list[tuple[int, int, int, str]]] = {}  # cue -> (start, end, order, text)
+    size: dict[int, int] = {}  # cue -> characters it holds so far
     out = Applied(list(cues))
-    reworded_from = {r.i1: r for r in rewords}
     for ins in plan.inserts:
         prev = tokens[ins.before - 1] if ins.before else None
         nxt = tokens[ins.before] if ins.before < len(tokens) else None
-        spans = {k: (cues[k].start / 1000, cues[k].end / 1000) for k in {t.cue for t in (prev, nxt) if t}}
-        placed = []  # (cue, position, word)
-        for word in ins.words:
-            def gap(k: int) -> float:
-                a, b = spans[k]
-                return 0.0 if a <= word.start <= b else min(abs(word.start - a), abs(word.start - b))
-            cue = min(spans, key=gap)
-            if gap(cue) > MAX_GAP:
-                placed = []
-                break
-            at_end = prev is not None and cue == prev.cue and (nxt is None or nxt.cue != cue)
-            placed.append((cue, prev.b if at_end else nxt.a, at_end, word))
-        if not placed:
-            continue
-        start = starts_sentence(plan, cues, ins.before) and not placed[0][2]
-        words = [styled(w.piece, w.norm, start and n == 0, names_) for n, (_, _, _, w) in enumerate(placed)]
-        for cue, group in _groups(placed):
-            at, at_end = group[0][1], group[0][2]
-            text = " ".join(words[n] for n, item in enumerate(placed) if item in group)
-            edits.setdefault(cue, []).append((at, at, 0, " " + text if at_end else text + " "))
-        if start and nxt is not None and nxt.piece[0].isupper() and not I_FORM.match(nxt.norm) \
-                and nxt.norm in lower and nxt.norm not in names_ and ins.before not in reworded_from:
+        # Where the subtitle ends a sentence, the recognizer's punctuation says where the words belong: to the sentence
+        # before ("tail": in front of its full stop), to the one after ("head": they begin it) or to neither ("own":
+        # a sentence between the two). Elsewhere they are words inside a sentence ("inline").
+        boundary = starts_sentence(plan, cues, ins.before)
+        if boundary and ins.left and not ins.right and prev is not None:
+            mode = "tail"
+        elif boundary and ins.right and nxt is not None:
+            mode = "head"
+        else:
+            mode = "own" if boundary else "inline"
+        core = [h.norm for h in ins.words if h.norm not in FILLERS]
+        if (mode in ("tail", "own") and core[-1] in DANGLING) or (mode == "own" and len(core) == 1 and core[0] in ALONE):
+            continue  # a sentence would end on "but" or be the one word "I": the speaker was cut off
+        place = _place(ins, mode, prev, nxt, cues)
+        if place is None:
+            continue  # said too far from the cue the words belong in
+        cue, at, after = place
+        # The words keep the commas the recognizer wrote around them, except where the subtitle's own punctuation
+        # already stands on that side.
+        text = " ".join(written(ins, mode, names_, not after or at > prev.b))
+        size[cue] = size.get(cue, len(" ".join(cues[cue].text.split()))) + len(text) + 1
+        if size[cue] > MAX_CUE:
+            size[cue] -= len(text) + 1
+            continue  # the cue is full: nobody reads three lines in the time of two
+        lead = ", " if ins.comma and mode != "own" and at == prev.b else " "
+        edits.setdefault(cue, []).append((at, at, 0, lead + text if after else text + " "))
+        if mode == "head" and ins.lower_next and nxt.piece[0].isupper() and not nxt.piece[1:2].isupper() \
+                and not I_FORM.match(nxt.norm) and nxt.norm not in names_:
             edits.setdefault(nxt.cue, []).append((nxt.a, nxt.a + 1, 1, nxt.piece[0].lower()))
         out.added += len(ins.words)
         out.inserts.append(ins)
-    for reword in rewords:
-        first, last = tokens[reword.i1], tokens[reword.i2 - 1]
-        text = cues[first.cue].text
-        if any(text[tokens[k].b:tokens[k + 1].a].strip() for k in range(reword.i1, reword.i2 - 1)):
-            continue  # markup or punctuation inside the run: leave it
-        start = first.piece[0].isupper()
-        pieces = [styled(h.piece, h.norm, start and n == 0, names_) for n, h in enumerate(reword.words)]
-        edits.setdefault(first.cue, []).append((first.a, last.b, 1, " ".join(pieces)))
-        out.reworded += 1
-        out.rewords.append(reword)
     for index, items in edits.items():
         text = cues[index].text
         for a, b, _, new in sorted(items, key=lambda e: (e[0], e[2]), reverse=True):
@@ -472,32 +455,38 @@ def apply(cues: list[tidy.Cue], plan: Plan, rewords: list[Reword]) -> Applied:
     return out
 
 
-def _groups(placed):
-    """Inserted words in front of one token, split by the cue each word belongs to (time order is kept)."""
-    result: list[tuple[int, list]] = []
-    for item in placed:
-        if result and result[-1][0] == item[0]:
-            result[-1][1].append(item)
-        else:
-            result.append((item[0], [item]))
-    return result
+def _place(ins: Insert, mode: str, prev: Tok | None, nxt: Tok | None, cues: list[tidy.Cue]) -> tuple[int, int, bool] | None:
+    """(cue, position in its text, whether the text follows the word before it) for the inserted words, which stay
+    together; None when they are said too far from that cue. "tail" and "head" name the cue; otherwise it is the one
+    on screen while the words are said."""
+    def gap(k: int, word: Heard) -> float:
+        a, b = cues[k].start / 1000, cues[k].end / 1000
+        return 0.0 if a <= word.start <= b else min(abs(word.start - a), abs(word.start - b))
+    if mode == "tail":
+        cue = prev.cue
+    elif mode == "head":
+        cue = nxt.cue
+    else:
+        cue = min(dict.fromkeys(t.cue for t in (prev, nxt) if t), key=lambda k: sum(gap(k, word) for word in ins.words))
+    if min(gap(cue, ins.words[0]), gap(cue, ins.words[-1])) > (BOUND_GAP if mode in ("tail", "head") else MAX_GAP):
+        return None
+    if mode == "tail" or (prev is not None and cue == prev.cue and (nxt is None or nxt.cue != cue)):
+        trail = TRAIL.match(cues[cue].text, prev.b)  # what the subtitle wrote straight after the word before
+        past = mode == "own" or (ins.comma and bool(trail.group()) and not SENTENCE_END.search(trail.group()))
+        return cue, trail.end() if past else prev.b, True
+    return cue, nxt.a, False
 
 
 def expected(plan: Plan, applied: Applied) -> list[str]:
-    """What the subtitle's words must be after ``applied``: the originals, the placed inserts, the confirmed rewords."""
+    """What the subtitle's words must be after ``applied``: the originals, the placed inserts."""
     inserts: dict[int, list[str]] = {}
     for ins in applied.inserts:
         inserts.setdefault(ins.before, []).extend(h.norm for h in ins.words)
-    rewords = {r.i1: r for r in applied.rewords}
     out, k = [], 0
     while k <= len(plan.tokens):
         out += inserts.get(k, [])
         if k == len(plan.tokens):
             break
-        if k in rewords:
-            out += [h.norm for h in rewords[k].words]
-            k = rewords[k].i2
-            continue
         out.append(plan.tokens[k].norm)
         k += 1
     return out
@@ -510,7 +499,7 @@ def render(cues: list[tidy.Cue]) -> str:
 # ------------------------------------------------------------------------------------------------ the entry
 @dataclass
 class Outcome:
-    """What ``match`` found. ``state``: ok | edited | matched | unchanged | partial, None when there was no score.
+    """What ``match`` found. ``state``: ok | edited | matched | unchanged, None when there was no score.
     ``srt`` is the merged file's text when something is to be written."""
     state: str | None
     detail: str
@@ -554,10 +543,11 @@ def choose_base(sidecar: list[tidy.Cue], verdict: SyncVerdict, tracks: list[tupl
 
 
 async def match(video: Path, subtitle: Path, verdict: SyncVerdict, *, audio: dict, speech: Speech, second_model: str,
-                third_model: str = "", bar: float = DEFAULT_BAR, config: measure.Config | None = None,
+                bar: float | None = DEFAULT_BAR, config: measure.Config | None = None,
                 duration: float | None = None, progress: Callable[[float], Awaitable[None]] | None = None,
                 tracks: Callable[[Path], Awaitable[list[tuple[int, str, bytes]]]] | None = None) -> Outcome:
-    """Merge the spoken words into a subtitle that is in sync (see the module text). Nothing is written here."""
+    """Merge the spoken words into a subtitle that is in sync (see the module text). Nothing is written here.
+    ``bar`` None: merge whatever the score (asked for by hand)."""
     cfg = config or measure.Config()
 
     async def report(fraction: float) -> None:
@@ -567,7 +557,7 @@ async def match(video: Path, subtitle: Path, verdict: SyncVerdict, *, audio: dic
     if verdict.mode != "text" or not verdict.wording:
         return Outcome(None, "Too few clear words were heard to score the wording.")
     heard = verdict.wording["heard"]
-    if heard >= bar:
+    if bar is not None and heard >= bar:
         return Outcome("ok", f"{heard:.0%} of the spoken words are in the subtitle.", record={"heard_before": heard})
     if heard < FLOOR:
         return Outcome("edited", f"Only {heard:.0%} of the spoken words are in the subtitle: not a near match, so its wording was not touched.",
@@ -577,35 +567,20 @@ async def match(video: Path, subtitle: Path, verdict: SyncVerdict, *, audio: dic
     base, label, _ = await asyncio.to_thread(choose_base, sidecar, verdict, found, cfg)
     try:
         first, second = await speech.track_models(video, audio, "en", duration, lambda f: report(0.8 * f), [None, second_model])
-    except (EngineError, asyncio.TimeoutError) as exc:
+    except (EngineUnavailable, asyncio.TimeoutError) as exc:
         return Outcome("edited", "Waiting for the speech model; tried again another time.", record={"heard_before": heard, "error": str(exc)[:200], "retry": True})
+    except EngineError as exc:  # the engine answered and its answer was unusable: asking again gives the same
+        return Outcome("edited", f"The speech engine could not transcribe this video ({str(exc)[:120]}), so the wording was not changed.",
+                       record={"heard_before": heard})
     plan = await asyncio.to_thread(plan_merge, base, first, second)
     before = await asyncio.to_thread(track_score, sidecar, heard_tokens(first))
-    record = {"base": label, "heard_before": (before or {}).get("heard", heard), "candidates": len(plan.rewords)}
+    record = {"base": label, "heard_before": (before or {}).get("heard", heard)}
     if plan.share > VALVE:
         return Outcome("edited", f"The subtitle differs from the speech in over {VALVE:.0%} of its words: not a near match, nothing changed.",
                        record=record)
-    confirmed: list[Reword] = []
-    state, skipped, unconfirmed = "matched", 0, 0
-    if plan.rewords and third_model:
-        clips, left = third_clips(plan.rewords)
-        skipped = len(left)
-        try:
-            for number, clip in enumerate(clips):
-                samples = await speech.clip(video, audio, clip.start, clip.end - clip.start)
-                tokens = [h.norm for h in heard_tokens((await speech.transcribe(samples, "en", third_model)).words)] if samples is not None else []
-                for k in clip.rewords:
-                    if third_confirms(plan, plan.rewords[k], tokens):
-                        confirmed.append(plan.rewords[k])
-                await report(0.8 + 0.15 * (number + 1) / len(clips))
-        except (EngineError, asyncio.TimeoutError, ValueError):  # not loaded within the short wait, or not a model of this engine
-            confirmed, state = [], "partial"
-    elif plan.rewords:
-        skipped = len(plan.rewords)
-    applied = await asyncio.to_thread(apply, base, plan, sorted(confirmed, key=lambda r: r.i1))
-    not_confirmed = len(plan.rewords) - applied.reworded if state != "partial" else 0
-    record.update(added=applied.added, reworded=applied.reworded, not_confirmed=not_confirmed, skipped=skipped)
-    changed = bool(applied.added or applied.reworded)
+    applied = await asyncio.to_thread(apply, base, plan)
+    record.update(added=applied.added)
+    changed = bool(applied.added)
     if changed:
         if [t.norm for t in tokens_of(applied.cues)] != expected(plan, applied):
             return Outcome("edited", "The merged text did not pass its own check, so nothing was written.", record=record)
@@ -613,9 +588,6 @@ async def match(video: Path, subtitle: Path, verdict: SyncVerdict, *, audio: dic
             return Outcome("edited", "The merge would have moved a cue, so nothing was written.", record=record)
     after = await asyncio.to_thread(track_score, applied.cues, heard_tokens(first))
     if not changed and base is sidecar:
-        if state == "partial":
-            record.update(heard_after=record["heard_before"])
-            return Outcome("partial", f"The speech model for rewording was not available; {len(plan.rewords)} spots wait for it.", record=record)
         return Outcome("unchanged", "Nothing could be confirmed by two recognizers, so the subtitle's wording was left as it is.", record=record)
     if before and after:
         if after["heard"] <= before["heard"] or after["extra"] > before["extra"] + 0.01:
@@ -626,12 +598,9 @@ async def match(video: Path, subtitle: Path, verdict: SyncVerdict, *, audio: dic
     if changed and not _clips_not_worse(verdict, base, applied.cues, cfg):
         return Outcome("edited", "The merged text matched the spots listened to less well, so nothing was written.", record=record)
     await report(1.0)
-    detail = (f"Added {applied.added} skipped word{'s' if applied.added != 1 else ''}, reworded {applied.reworded} spot{'s' if applied.reworded != 1 else ''}"
-              f" ({not_confirmed} left as written); {record['heard_before']:.0%} -> {record['heard_after']:.0%} of the spoken words"
+    detail = (f"Added {applied.added} skipped word{'s' if applied.added != 1 else ''}; {record['heard_before']:.0%} -> {record['heard_after']:.0%} of the spoken words"
               + (f"; based on the embedded track ({label})." if label != "sidecar" else "."))
-    if state == "partial":
-        detail += f" {len(plan.rewords)} rewordings wait for the speech model."
-    return Outcome(state, detail, render(applied.cues), record)
+    return Outcome("matched", detail, render(applied.cues), record)
 
 
 async def _embedded(video: Path) -> list[tuple[int, str, bytes]]:

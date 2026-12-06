@@ -18,7 +18,7 @@ from .captions.ledger import fingerprint
 from .store import utcnow
 
 STATUSES = ("in_sync", "fixed", "replaced", "generated", "out_of_sync", "attention", "review", "undone", "pending")
-WORDING_STATES = ("ok", "edited", "matched", "unchanged", "partial")  # "" = checked, no wording score possible; NULL = not scored yet
+WORDING_STATES = ("ok", "edited", "matched", "unchanged")  # "" = checked, no wording score possible; NULL = not scored yet
 SETTLED = ("in_sync", "fixed", "replaced", "generated", "review", "undone")  # nothing more to do until something changes
 
 _SCHEMA = """
@@ -67,6 +67,7 @@ class SyncLedger:
         # timing-only readings for review: check both again now that dub captions are heard against the English dub.
         self.db.execute("UPDATE subtitle_sync SET status='pending' WHERE (kind='cc' AND json_extract(verdict,'$.mode')='timing') "
                         "OR (status='review' AND detail LIKE 'The timing-only check read:%')")
+        self.db.execute("UPDATE subtitle_sync SET wording_state='matched' WHERE wording_state='partial'")   # 0.8.0 and 0.8.1 left rows waiting for a third model
         self.db.commit()
 
     @staticmethod
@@ -192,22 +193,20 @@ class SyncLedger:
     def wording_counts(self) -> dict[str, int]:
         found = {state: 0 for state in WORDING_STATES}
         found.update({row[0]: row[1] for row in self.db.execute(
-            "SELECT wording_state,COUNT(*) FROM subtitle_sync WHERE wording_state IN ('ok','edited','matched','unchanged','partial') GROUP BY wording_state")})
+            "SELECT wording_state,COUNT(*) FROM subtitle_sync WHERE wording_state IN ('ok','edited','matched','unchanged') GROUP BY wording_state")})
         return found
 
     @_locked
     def wording_candidates(self) -> list[dict]:
-        """Subtitles in sync that have no wording score yet, or whose wording is edited or half-merged (see ``wording_due``)."""
+        """Subtitles in sync that have no wording score yet, or whose wording is edited (see ``wording_due``)."""
         return [self._row(row) for row in self.db.execute(
-            "SELECT * FROM subtitle_sync WHERE status IN ('in_sync','fixed') AND (wording_state IS NULL OR wording_state IN ('edited','partial')) ORDER BY rowid")]
+            "SELECT * FROM subtitle_sync WHERE status IN ('in_sync','fixed') AND (wording_state IS NULL OR wording_state = 'edited') ORDER BY rowid")]
 
     @_locked
     def listing(self, status: str | None = None, limit: int = 50, offset: int = 0, search: str | None = None,
                 wording: str | None = None) -> dict:
         where, args = [], []
-        if wording == "edited":  # subtitles whose wording differs from the speech (including those half-merged)
-            where.append("wording_state IN ('edited','partial')")
-        elif wording:
+        if wording:
             where.append("wording_state=?")
             args.append(wording)
         if status:
@@ -261,7 +260,7 @@ WORDING_FLOOR = 0.75  # below this the subtitle is another script; nothing is me
 
 def wording_due(row: dict, bar: float, merging: bool, scoring: bool) -> bool:
     """Whether a settled row is worth looking at again for its wording. ``scoring``: wording is not off (unscored rows get a
-    score); ``merging``: fix mode (edited subtitles are merged, half-merged ones finished)."""
+    score); ``merging``: fix mode (edited subtitles are merged)."""
     if row["status"] not in ("in_sync", "fixed"):
         return False
     state, record = row.get("wording_state"), row.get("wording") or {}
@@ -269,8 +268,6 @@ def wording_due(row: dict, bar: float, merging: bool, scoring: bool) -> bool:
         return scoring
     if not merging:
         return False
-    if state == "partial":
-        return True
     if state == "edited":
         return bool(record.get("retry")) or (not record.get("attempted") and WORDING_FLOOR <= record.get("heard", 0) < bar)
     return False

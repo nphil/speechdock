@@ -34,13 +34,13 @@ export interface Job {
   tidy?: Tidy | null;
   sync?: SyncReport | null;
 }
-export interface Settings { engine_url: string; transcription_model: string; translation_model: string; detection_model: string; inference_timeout_seconds: number; connect_timeout_seconds: number; max_upload_mb: number; retention_days: number; default_language: string; auto_captions: boolean; auto_tidy: boolean; subtitle_sync: 'off' | 'report' | 'fix'; subtitle_wording: 'off' | 'report' | 'fix'; wording_bar: number; wording_second_model: string; wording_third_model: string; sync_window_start: string; sync_window_end: string; sync_bazarr_daily_cap: number; quarantine_retention_days: number }
+export interface Settings { engine_url: string; transcription_model: string; translation_model: string; detection_model: string; inference_timeout_seconds: number; connect_timeout_seconds: number; max_upload_mb: number; retention_days: number; default_language: string; auto_captions: boolean; auto_tidy: boolean; subtitle_sync: 'off' | 'report' | 'fix'; subtitle_wording: 'off' | 'report' | 'fix'; wording_bar: number; wording_second_model: string;  sync_window_start: string; sync_window_end: string; sync_bazarr_daily_cap: number; quarantine_retention_days: number }
 export interface Tidy { video?: string; anime?: boolean; written: string[]; renamed: [string, string][]; quarantined: string[]; pending: string[]; errors: string[]; notes?: string[]; plex_refreshed?: boolean }
 export type SyncStatus = 'in_sync' | 'fixed' | 'replaced' | 'generated' | 'out_of_sync' | 'attention' | 'review' | 'undone' | 'pending';
 export interface SyncSpot { t: number; status: string; mode: string | null; offset: number | null; note: string }
 export interface SyncVerdict { kind: string; detail: string; mode: string; offset?: number | null; slope?: number | null; segments?: [number, number][] | null; spots: SyncSpot[] }
-export type WordingState = 'ok' | 'edited' | 'matched' | 'unchanged' | 'partial';
-export interface SyncWording { heard: number; extra: number; words: number; detail?: string; base?: string; added?: number; reworded?: number; not_confirmed?: number; candidates?: number; heard_before?: number }
+export type WordingState = 'ok' | 'edited' | 'matched' | 'unchanged';
+export interface SyncWording { heard: number; extra: number; words: number; detail?: string; base?: string; added?: number; heard_before?: number }
 export interface SyncItem {
   subtitle: string; video: string; kind: 'orig' | 'cc'; status: SyncStatus; detail: string; verdict: SyncVerdict | null; actions: string[];
   wording_state?: WordingState | '' | null; wording?: SyncWording | null; job_id: string | null; checked_at: string | null; updated_at: string; unchanged?: boolean;

@@ -179,9 +179,8 @@ class Attention(Exception):
 class Run:
     """One sync job: the video, its audio choice, and what happens to each of its subtitles."""
 
-    def __init__(self, app: FastAPI, job: dict, progress, data_dir: Path, engine_for, engine_for_short=None):
+    def __init__(self, app: FastAPI, job: dict, progress, data_dir: Path, engine_for):
         self.app, self.job, self.progress, self.data_dir, self.engine_for = app, job, progress, data_dir, engine_for
-        self.engine_for_short = engine_for_short or engine_for  # the wording merge's models: a short wait for one that is not loaded
         self.store, self.ledger = app.state.store, app.state.sync_ledger
         self.request = job["request"]
         self.settings = self.store.get_settings()
@@ -195,7 +194,6 @@ class Run:
         self.merge = False  # the wording merge runs after timing is settled
         self.scoring = True
         self.speech = None
-        self.wording_speech = None
         self.part = (0.0, 1.0)
 
     # ------------------------------------------------------------------ calls into the checker
@@ -240,6 +238,7 @@ class Run:
         wmode = settings["subtitle_wording"]
         self.scoring = wmode != "off" or action == "wording"
         self.merge = action == "wording" or (action in ("auto", "fix") and wmode == "fix")
+        self.asked = action == "wording"  # asked for by hand: merge whatever the score
         # Dub captions first: one heard in sync becomes the timing reference for the translation (confirm_timing).
         subtitles = sorted(eligible(self.video, self.app.state.ledger), key=lambda item: item[1] != "cc")
         if request.get("subtitle"):
@@ -326,12 +325,6 @@ class Run:
             return "", None
         return ("ok" if found["heard"] >= float(self.settings["wording_bar"]) else "edited"), dict(found)
 
-    def wording_engine(self):
-        from .sync import EngineSpeech
-        if self.wording_speech is None:
-            self.wording_speech = EngineSpeech(self.engine_for_short, workdir=self.data_dir / "sync-work")
-        return self.wording_speech
-
     async def merge_wording(self, subtitle: Path, kind: str, verdict, actions: list[str]) -> tuple[str | None, dict | None, bool]:
         """Merge what the speech models agree was said into an in-sync English subtitle. Returns (state, record, written)."""
         from . import sync
@@ -346,8 +339,8 @@ class Run:
         try:
             outcome = await sync.match_wording(
                 self.video, subtitle, verdict, audio=kw["audio"], second_model=settings["wording_second_model"],
-                third_model=settings["wording_third_model"], bar=float(settings["wording_bar"]), duration=self.duration,
-                progress=self._progress, speech=self.wording_engine())
+                bar=None if self.asked else float(settings["wording_bar"]), duration=self.duration,
+                progress=self._progress, speech=kw["speech"])
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # the wording is a bonus: whatever goes wrong here must not undo the timing result
@@ -357,11 +350,11 @@ class Run:
         if outcome.state is None:
             return state, record, False
         merged = {**record, **outcome.record, "detail": outcome.detail}
-        if "heard_after" in outcome.record and outcome.state in ("matched", "partial"):
+        if "heard_after" in outcome.record and outcome.state == "matched":
             merged["heard"], merged["extra"] = outcome.record["heard_after"], outcome.record.get("extra_after", merged.get("extra"))
         if outcome.state in ("edited", "unchanged") and not outcome.record.get("retry"):
             merged["attempted"] = True
-        wrote = bool(outcome.srt) and outcome.state in ("matched", "partial")
+        wrote = bool(outcome.srt) and outcome.state == "matched"
         if wrote:
             self.journal.write(subtitle, outcome.srt.encode("utf-8"), f"wording matched to the speech: {outcome.detail}")
             actions.append(f"Matched the wording to the speech. {outcome.detail}")
@@ -657,8 +650,8 @@ class Retry(Exception):
         self.changed = changed
 
 
-async def run_sync_job(app: FastAPI, job: dict, progress, data_dir: Path, engine_for, engine_for_short=None) -> dict:
-    return await Run(app, job, progress, data_dir, engine_for, engine_for_short).run()
+async def run_sync_job(app: FastAPI, job: dict, progress, data_dir: Path, engine_for) -> dict:
+    return await Run(app, job, progress, data_dir, engine_for).run()
 
 
 # ---------------------------------------------------------------------------------------------- API

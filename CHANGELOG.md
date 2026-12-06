@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.8.2 — 2026-12-06
+
+- Rewording is removed, and with it the third model (`wording_third_model`) and the *Partly matched* state. Measured against a second human subtitle, three recognizers agreeing against the subtitle's own words were wrong far more often than right, so the merge now only puts skipped words back and never changes a word. A row an earlier version left as *Partly matched* is shown as *Matched to the speech*.
+- Skipped words go where they belong: in front of a full stop when they carry on the sentence, in front of the next sentence when they begin it, and as their own sentence with the recognizer's punctuation otherwise.
+- Not put in: interjections ("oh", "ugh"), stutters, repeated lines, restarts, cut-off endings ("...but."), anything said while a song line or sign is on screen, and words next to a spot where the recognizers and the subtitle disagree about the words that are there.
+- Words that are put in stay together in one cue, and a cue is never filled beyond two full lines. A whole line the subtitle does not have (more than eight words in a row) is left out: it would need a cue of its own.
+- "&" counts as "and", and skipped words next to a contraction the subtitle spelled out ("I'd" for "I would") are found.
+- A changed cue keeps its line break when the lines still fit, and the word after words that now begin its sentence is written in the case the recognizer gave it.
+- A stretch the second model's answer is refused for no longer stops the merge (nothing is confirmed in that stretch), and an answer the engine refuses is no longer tried again every night.
+- The default `wording_bar` is 95% (was 97%): captions SpeechDock generates from the audio score a median of 96% on the spot clips, so 97% flagged nearly everything.
+
 ## 0.8.1 — 2026-12-06
 
 - Verbatim merge: the third model's vote on a differently worded spot is read at that spot (the words together with the subtitle word before or after them), not anywhere in the clip. A correct rewording was left out whenever the subtitle's word happened to be said within the same few seconds.

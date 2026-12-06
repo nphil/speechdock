@@ -139,14 +139,14 @@ async def repair(video: Path, subtitle: Path, verdict: SyncVerdict, *, audio: di
                   f"{detail} {verified.detail}" if good else f"{detail} But it did not check out: {verified.detail}")
 
 
-async def match_wording(video: Path, subtitle: Path, verdict: SyncVerdict, *, audio: dict, second_model: str, third_model: str = "",
+async def match_wording(video: Path, subtitle: Path, verdict: SyncVerdict, *, audio: dict, second_model: str,
                         bar: float = wording.DEFAULT_BAR, duration: float | None = None,
                         progress: Callable[[float], Awaitable[None] | None] | None = None, speech: Speech | None = None,
                         config: Config | None = None) -> wording.Outcome:
-    """Merge what two or three speech models agree was said into an in-sync English subtitle (``wording.match``).
+    """Merge what two speech models agree was said into an in-sync English subtitle (``wording.match``).
 
     ``verdict`` is a text-mode check of ``subtitle`` (its recorded clips are the evidence). Nothing is written."""
     async def reporting(fraction: float) -> None:
         await _report(progress, fraction)
     return await wording.match(video, subtitle, verdict, audio=audio, speech=_services(speech), second_model=second_model,
-                               third_model=third_model, bar=bar, config=config, duration=duration, progress=reporting)
+                               bar=bar, config=config, duration=duration, progress=reporting)

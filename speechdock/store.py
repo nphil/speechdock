@@ -26,9 +26,8 @@ DEFAULT_SETTINGS = {
     "auto_tidy": False,
     "subtitle_sync": "report",  # off | report | fix
     "subtitle_wording": "report",  # off | report | fix: how closely each subtitle follows the speech, and whether to merge what two or three models agree was said
-    "wording_bar": 0.97,  # a subtitle holding this share of the spoken words is left alone
+    "wording_bar": 0.95,  # a subtitle holding this share of the spoken words is left alone
     "wording_second_model": "speechdock-small",  # second opinion on skipped words (listens to the whole track once)
-    "wording_third_model": "speechdock-large-v3-q5_0",  # third opinion on rewordings, on short clips only; empty = never reword
     "sync_window_start": "03:00",  # server local time; the library sweep runs only inside this window
     "sync_window_end": "08:00",
     "sync_bazarr_daily_cap": 20,  # subtitles SpeechDock may download through Bazarr per day

@@ -1,13 +1,12 @@
 """Subtitle wording: the score, and the verbatim merge. Synthetic sentences only."""
 import asyncio
 
-import numpy as np
 import pytest
 
 from speechdock import tidy
-from speechdock.engine import EngineError
+from speechdock.engine import EngineError, EngineUnavailable
 from speechdock.sync import measure, wording
-from speechdock.sync.model import Clip, SyncVerdict, Transcript, Word
+from speechdock.sync.model import Clip, SyncVerdict, Word
 from tests.test_sync_fakes import sentences
 
 AUDIO = {"index": 1, "codec_type": "audio"}
@@ -40,9 +39,9 @@ def voices(lines, extra=None):
     return words
 
 
-def merge(cues, p, w, rewords=True):
+def merge(cues, p, w):
     plan = wording.plan_merge(cues, p, w)
-    applied = wording.apply(cues, plan, plan.rewords if rewords else [])
+    applied = wording.apply(cues, plan)
     return plan, applied
 
 
@@ -86,19 +85,84 @@ def test_an_unclear_word_is_not_inserted():
 
 def test_a_word_in_a_pause_far_from_any_cue_is_not_inserted():
     lines = script()
-    far = [Word(0.5, 0.8, "ghost", 0.9)]  # before the first cue, 2.2 s away
-    assert merge(subtitle_of(lines), far + voices(lines), far + voices(lines))[1].added == 0
+    far = [Word(lines[-1][0] + 6.0, lines[-1][0] + 6.3, "ghost", 0.9)]  # 4 s after the last cue has gone
+    assert merge(subtitle_of(lines), voices(lines) + far, voices(lines) + far)[1].added == 0
 
 
-def test_a_word_goes_into_the_cue_holding_its_time_at_a_cue_boundary():
+def boundary_scene(heard_first, heard_second, extra=()):
+    """Two cues, "We found the keys." and "Then we left.", with what the recognizers heard for each."""
     lines = [(10.0, "We found the keys."), (12.2, "Then we left.")] + [(s, t) for s, t in script(30) if s > 20]
     cues = subtitle_of(lines)
-    p = voices(lines) + [Word(12.1, 12.3, "quickly", 0.9)]
+    p = voices(lines, {0: heard_first, 1: heard_second}) + list(extra)
     p.sort(key=lambda x: x.start)
-    _, applied = merge(cues, p, list(p))
-    texts_ = texts(applied.cues)
-    assert texts_[0] == "We found the keys." or "quickly" in texts_[0]
-    assert "quickly" in texts_[0] + texts_[1] and sum("quickly" in t for t in texts_) == 1
+    return texts(merge(cues, p, list(p))[1].cues)
+
+
+def test_words_that_carry_on_a_sentence_go_in_front_of_its_full_stop():
+    assert boundary_scene("We found the keys quickly.", "Then we left.")[:2] == ["We found the keys quickly.", "Then we left."]
+
+
+def test_words_that_begin_the_next_sentence_go_in_front_of_it_in_the_recognizers_case():
+    # said while the first cue is still up, but the recognizer's full stop puts them with the second sentence
+    got = boundary_scene("We found the keys.", "then we left.", [Word(11.9, 12.0, "And", 0.9), Word(12.0, 12.1, "so", 0.9)])
+    assert got[:2] == ["We found the keys.", "And so then we left."]  # the recognizer wrote "then" small
+    got = boundary_scene("We found the keys.", "Then we left.", [Word(11.9, 12.0, "Well,", 0.9)])
+    assert got[:2] == ["We found the keys.", "Well, Then we left."]  # ... and here with a capital: left as the subtitle has it
+
+
+def test_a_sentence_of_its_own_keeps_its_full_stop_and_goes_where_it_is_said():
+    got = boundary_scene("We found the keys.", "Then we left.", [Word(11.7, 11.9, "Finally.", 0.9)])
+    assert got[:2] == ["We found the keys. Finally.", "Then we left."]
+    got = boundary_scene("We found the keys.", "Then we left.", [Word(12.15, 12.19, "Finally.", 0.9)])
+    assert got[:2] == ["We found the keys.", "Finally. Then we left."]
+
+
+def test_a_false_start_or_a_word_the_subtitle_has_beside_it_is_not_doubled():
+    assert boundary_scene("We found the the keys.", "Then then we left.")[:2] == ["We found the keys.", "Then we left."]
+    assert boundary_scene("We the found the keys.", "Then we left.")[0] == "We found the keys."
+    assert boundary_scene("We found a the keys.", "Oh. I. Then we left.")[:2] == ["We found the keys.", "Then we left."]
+
+
+def test_a_sentence_never_ends_on_a_word_the_speaker_was_cut_off_at():
+    assert boundary_scene("We found the keys but.", "Then we left.")[0] == "We found the keys."
+
+
+def test_words_stay_together_in_one_cue():
+    got = boundary_scene("We found the keys.", "Then we left.", [Word(11.95, 12.0, "Finally", 0.9), Word(12.15, 12.19, "done.", 0.9)])
+    assert got[:2] in (["We found the keys. Finally done.", "Then we left."], ["We found the keys.", "Finally done. Then we left."])
+
+
+def test_words_are_put_in_only_between_words_both_agree_on():
+    # "Do you promise": the recognizers part ways with the subtitle right after "you", so "Do" alone would be half a change
+    assert boundary_scene("Do we find the keys.", "Then we left.")[0] == "We found the keys."
+    assert boundary_scene("We found the old keys.", "Then we left.")[0] == "We found the old keys."
+
+
+def test_a_whole_line_the_subtitle_does_not_have_and_a_full_cue_are_left_alone():
+    long = "We found the keys under one of those very old wooden kitchen chairs."
+    assert boundary_scene(long, "Then we left.")[0] == "We found the keys."  # nine words: a line of its own, not made here
+    full = "We found the keys behind a cupboard that nobody had ever opened since the summer of the great flood."
+    lines = [(10.0, full), (14.0, "Then we left.")] + [(s, t) for s, t in script(30) if s > 20]
+    p = voices(lines, {0: full.replace("found", "finally found")})
+    assert texts(merge(subtitle_of(lines), p, list(p))[1].cues)[0] == full
+
+
+def test_an_ampersand_is_the_word_and():
+    lines = [(10.0, "Salt & pepper were gone."), (12.2, "Then we left.")] + [(s, t) for s, t in script(30) if s > 20]
+    p = voices(lines, {0: "Salt and pepper were gone."})
+    assert merge(subtitle_of(lines), p, list(p))[1].added == 0
+
+
+def test_commas_the_recognizer_wrote_around_the_words_are_kept():
+    assert boundary_scene("We found the keys, the old ones, luckily.", "Then we left.")[0] == "We found the keys, the old ones, luckily."
+    lines = [(10.0, "We found the keys luckily."), (12.2, "Then we left.")] + [(s, t) for s, t in script(30) if s > 20]
+    p = voices(lines, {0: "We found the keys, the old ones, luckily."})
+    assert texts(merge(subtitle_of(lines), p, list(p))[1].cues)[0] == "We found the keys the old ones, luckily."
+
+
+def test_a_name_the_recognizer_capitalises_inside_a_sentence_keeps_its_capital():
+    # the subtitle skipped "Lisbon"; the recognizer wrote it with a capital in the middle of its sentence
+    assert boundary_scene("We found the Lisbon keys.", "Then we left.")[0] == "We found the Lisbon keys."
 
 
 def test_a_sentence_start_insert_is_capitalised_and_the_next_word_lowercased_unless_a_name():
@@ -130,7 +194,7 @@ def test_changed_cues_are_rewrapped_but_a_dialogue_pair_keeps_its_lines():
 
 def test_a_long_changed_cue_is_wrapped_on_two_lines():
     lines = script()
-    heard = {4: lines[4][1].rstrip(".") + " and then everyone went home together"}
+    heard = {4: lines[4][1].rstrip(".") + " and then everyone went home together."}
     _, applied = merge(subtitle_of(lines), voices(lines, heard), voices(lines, heard))
     rows = applied.cues[4].text.split("\n")
     assert len(rows) == 2 and "everyone went home together" in " ".join(rows)  # too long for 42, but no word is dropped
@@ -142,16 +206,7 @@ def test_equivalent_forms_are_never_changed():
                                             5: "Okay, thank you.", 6: "I have 3 keys."}.get(k, t))
     heard = {3: "we are gonna move the car", 4: "its color and the Genos paint", 5: "ok thank you", 6: "I have three keys"}
     plan, applied = merge(cues, voices(lines, heard), voices(lines, heard))
-    assert plan.rewords == [] and applied.cues[3:7] == cues[3:7]
-
-
-def test_a_reword_both_models_agree_on_is_a_candidate_and_needs_the_third_vote():
-    lines = script()
-    cues = subtitle_of(lines, lambda k, t: "We mended the old radio today." if k == 3 else t)
-    p = voices(lines, {3: "We fixed the old radio today"})
-    plan, applied = merge(cues, p, list(p), rewords=False)
-    assert len(plan.rewords) == 1 and plan.rewords[0].words[0].norm == "fixed" and applied.cues[3] == cues[3]
-    assert wording.apply(cues, plan, plan.rewords).cues[3].text == "We fixed the old radio today."
+    assert plan.inserts == [] and applied.cues[3:7] == cues[3:7]
 
 
 def test_deletions_never_happen_and_lyrics_labels_and_markup_are_untouched():
@@ -173,91 +228,28 @@ def test_deletions_never_happen_and_lyrics_labels_and_markup_are_untouched():
 
 def test_too_many_changes_is_not_a_near_match():
     lines = script()
-    heard = {k: "completely unrelated speech about other matters here" for k in range(0, 40, 2)}
+    heard = {k: lines[k][1].rstrip(".") + " and then everyone went home together." for k in range(0, 40, 2)}
     plan = wording.plan_merge(subtitle_of(lines), voices(lines, heard), voices(lines, heard))
     assert plan.share > wording.VALVE
 
 
-# ---------------------------------------------------------------- the third model's clips
-def reword(start, end, i=0):
-    return wording.Reword(i, i + 1, [wording.Heard("x", "x", start, end, 0.9)])
-
-
-def test_touching_candidates_share_one_clip_and_far_ones_get_their_own():
-    clips, left = wording.third_clips([reword(10, 11), reword(14, 15), reword(60, 61)])
-    assert [(c.start, c.end, c.rewords) for c in clips] == [(7, 18, [0, 1]), (57, 64, [2])] and left == []
-
-
-def test_a_clip_never_outgrows_the_engines_window():
-    clips, _ = wording.third_clips([reword(10 + 6 * k, 11 + 6 * k) for k in range(8)])
-    assert all(c.end - c.start <= wording.CLIP_MAX for c in clips) and sum(len(c.rewords) for c in clips) == 8
-
-
-def test_the_third_models_audio_is_capped():
-    cands = [reword(100 * k, 100 * k + 1) for k in range(20)]  # 7 s each
-    clips, left = wording.third_clips(cands, budget=30)
-    assert len(clips) == 4 and len(left) == 16
-
-
-def test_the_third_vote_needs_parakeets_run_and_not_the_subtitles():
-    lines = script()
-    cues = subtitle_of(lines, lambda k, t: "We mended the old radio today." if k == 3 else t)
-    p = voices(lines, {3: "We fixed the old radio today"})
-    plan = wording.plan_merge(cues, p, list(p))
-    r = plan.rewords[0]
-    assert wording.third_confirms(plan, r, "we fixed the old radio today".split())
-    assert not wording.third_confirms(plan, r, "we mended the old radio today".split())
-    assert not wording.third_confirms(plan, r, "we repaired the old radio today".split())
-
-
-def test_the_third_vote_looks_at_the_spot_not_at_the_same_word_elsewhere_in_the_clip():
-    lines = script()
-    cues = subtitle_of(lines, lambda k, t: "We mended the old radio today." if k == 3 else t)
-    p = voices(lines, {3: "We fixed the old radio today"})
-    plan = wording.plan_merge(cues, p, list(p))
-    r = plan.rewords[0]
-    # "mended" is said a moment later in the same clip: the swap at this spot still stands.
-    assert wording.third_confirms(plan, r, "we fixed the old radio today she mended it too".split())
-    # The third model heard the subtitle's word here and Parakeet's word elsewhere: not confirmed.
-    assert not wording.third_confirms(plan, r, "he fixed it and we mended the old radio today".split())
-
-
 # ---------------------------------------------------------------- the whole match
 class Voices:
-    """The speech services: Parakeet and the second model hear ``p`` and ``w``, the third model hears ``third`` in clips."""
+    """The speech services: Parakeet and the second model hear ``p`` and ``w``."""
 
-    def __init__(self, p, w, third=None, third_error=None):
-        self.p, self.w, self.third, self.third_error = p, w, third, third_error
-        self.models, self.clips, self.t0 = None, [], 0.0
+    def __init__(self, p, w):
+        self.p, self.w = p, w
+        self.models = None
 
     async def track_models(self, video, audio, language, duration, progress, models):
         self.models = models
         return [self.p, self.w]
 
-    async def clip(self, video, audio, start, length):
-        self.t0 = start
-        self.clips.append((start, length))
-        return np.zeros(int(length * 16000), dtype=np.float32)
-
-    async def transcribe(self, samples, language, model=None):
-        if self.third_error:
-            raise self.third_error
-        end = self.t0 + samples.size / 16000
-        words = [Word(x.start - self.t0, x.end - self.t0, x.text, x.prob) for x in self.third if self.t0 <= x.start < end]
-        return Transcript(words, "en", 0.99)
-
-
-def scene(third="agrees"):
-    """A subtitle that skipped two words in cue 3 and words one spot of cue 9 differently from what was said."""
+def scene():
+    """A subtitle that skipped two words in cue 3."""
     lines = script()
-    word = lines[9][1].split()[2]
-    said_ = lines[9][1].replace(word, "mended", 1)
-    assert word != "mended"
-    heard = {3: lines[3][1].replace("the", "the really old", 1), 9: said_}
-    cues = subtitle_of(lines)
-    p = voices(lines, heard)
-    third_words = p if third == "agrees" else voices(lines, {3: heard[3]})  # the subtitle's version of cue 9
-    return lines, cues, p, third_words
+    heard = {3: lines[3][1].replace("the", "the really old", 1)}
+    return lines, subtitle_of(lines), voices(lines, heard)
 
 
 def verdict_of(cues, heard=0.9):
@@ -270,62 +262,54 @@ def run_match(tmp_path, cues, speech, verdict=None, **kw):
 
     async def no_tracks(path):
         return []
-    args = dict(audio=AUDIO, speech=speech, second_model="small", third_model="large", tracks=no_tracks)
+    args = dict(audio=AUDIO, speech=speech, second_model="small", tracks=no_tracks)
     args.update(kw)
     return asyncio.run(wording.match(video, sub, verdict or verdict_of(cues), **args))
 
 
-def test_inserts_need_two_models_and_a_reword_needs_the_third(tmp_path):
-    lines, cues, p, third = scene()
-    speech = Voices(p, p, third)
+def test_inserts_need_two_models_and_the_outcome_says_what_was_added(tmp_path):
+    lines, cues, p = scene()
+    speech = Voices(p, p)
     out = run_match(tmp_path, cues, speech)
-    assert out.state == "matched"
-    assert (out.record["added"], out.record["reworded"], out.record["not_confirmed"]) == (2, 1, 0)
-    assert "mended" in out.srt and "really old" in " ".join(out.srt.split())
-    assert speech.models == [None, "small"] and out.record["heard_after"] > out.record["heard_before"]
-    assert len(speech.clips) == 1 and speech.clips[0][1] <= wording.CLIP_MAX  # only a clip around the spot, never the whole track
+    assert out.state == "matched" and out.record["added"] == 2
+    assert "really old" in " ".join(out.srt.split()) and speech.models == [None, "small"]
+    assert out.record["heard_after"] > out.record["heard_before"]
+    assert out.detail == ("Added 2 skipped words; 99% -> 100% of the spoken words.")
 
 
-def test_a_third_model_that_sides_with_the_subtitle_leaves_the_spot_alone(tmp_path):
-    lines, cues, p, third = scene("subtitle")
-    out = run_match(tmp_path, cues, Voices(p, p, third))
-    assert out.state == "matched" and (out.record["added"], out.record["reworded"], out.record["not_confirmed"]) == (2, 0, 1)
-    assert "mended" not in out.srt
+def test_a_run_only_one_model_heard_is_not_inserted(tmp_path):
+    lines, cues, p = scene()
+    out = run_match(tmp_path, cues, Voices(p, voices(lines)))
+    assert out.state == "unchanged" and out.srt is None
 
 
-def test_without_a_third_model_only_inserts_are_made(tmp_path):
-    lines, cues, p, third = scene()
-    speech = Voices(p, p, third)
-    out = run_match(tmp_path, cues, speech, third_model="")
-    assert out.state == "matched" and out.record["added"] == 2 and out.record["reworded"] == 0 and speech.clips == []
+def test_the_subtitles_own_words_in_another_spelling_keep_the_subtitles_form():
+    lines = script()
+    cues = subtitle_of(lines, lambda k, t: "I'd rather walk home." if k == 3 else t)
+    heard = voices(lines, {3: "I mean, I would rather walk home."})
+    plan, applied = merge(cues, heard, list(heard))
+    assert [i.words[0].norm for i in plan.inserts] == ["i"] and applied.added == 2
+    assert applied.cues[3].text == "I mean, I'd rather walk home."
 
 
-def test_a_third_model_that_will_not_start_finishes_the_inserts_and_waits_with_the_rewordings(tmp_path):
-    lines, cues, p, third = scene()
-    out = run_match(tmp_path, cues, Voices(p, p, third, third_error=EngineError("busy")))
-    assert out.state == "partial" and out.record["added"] == 2 and "mended" not in out.srt
-    assert out.record["candidates"] == 1
-    # the later run starts from the half-merged file: the inserts are already in, the third model now answers
-    merged = tidy.parse_file(out.srt.encode(), "srt")
-    later = run_match(tmp_path, merged, Voices(p, p, third), verdict=verdict_of(merged, 0.93))
-    assert later.state == "matched" and later.record["added"] == 0 and later.record["reworded"] == 1 and "mended" in later.srt
-
-
-def test_a_subtitle_at_the_bar_is_left_alone_and_a_different_script_is_not_merged(tmp_path):
-    lines, cues, p, third = scene()
-    assert run_match(tmp_path, cues, Voices(p, p, third), verdict=verdict_of(cues, 0.98)).state == "ok"
-    low = run_match(tmp_path, cues, Voices(p, p, third), verdict=verdict_of(cues, 0.6))
+def test_a_subtitle_at_the_bar_is_left_alone_unless_asked_for_and_a_different_script_is_not_merged(tmp_path):
+    lines, cues, p = scene()
+    assert run_match(tmp_path, cues, Voices(p, p), verdict=verdict_of(cues, 0.98)).state == "ok"
+    assert run_match(tmp_path, cues, Voices(p, p), verdict=verdict_of(cues, 0.98), bar=None).record["added"] == 2
+    low = run_match(tmp_path, cues, Voices(p, p), verdict=verdict_of(cues, 0.6))
     assert low.state == "edited" and low.srt is None
 
 
-def test_a_second_model_that_is_unavailable_leaves_the_subtitle_edited_and_to_be_retried(tmp_path):
-    lines, cues, p, third = scene()
+def test_an_engine_that_is_down_is_retried_later_and_an_unusable_answer_is_not(tmp_path):
+    lines, cues, p = scene()
 
-    class Down(Voices):
+    class Fails(Voices):
         async def track_models(self, *args):
-            raise EngineError("engine unavailable")
-    out = run_match(tmp_path, cues, Down(p, p, third))
-    assert out.state == "edited" and out.srt is None and out.record["retry"] is True
+            raise self.p
+    down = run_match(tmp_path, cues, Fails(EngineUnavailable("engine not reachable"), None))
+    assert down.state == "edited" and down.srt is None and down.record["retry"] is True
+    refused = run_match(tmp_path, cues, Fails(EngineError("Invalid or overlapping subtitle timings"), None))
+    assert refused.state == "edited" and refused.srt is None and "retry" not in refused.record
 
 
 def test_the_score_counts_only_what_lies_between_the_first_and_last_matched_line_of_a_clip():

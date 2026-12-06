@@ -174,8 +174,7 @@
             <span>Matching changes only words two or three models agree on. The original is kept in quarantine and every change can be undone.</span>
           </label>
           <label>Leave a subtitle alone at or above <span>share of spoken words it contains</span><input type="number" required min="0.8" max="1" step="0.01" bind:value={settings.wording_bar} /></label>
-          <div class="columns"><label>Second speech model <span>listens to the whole video once</span><input type="text" required maxlength="200" bind:value={settings.wording_second_model} /></label><label>Third speech model <span>hears only short clips; empty means words are never reworded</span><input type="text" maxlength="200" bind:value={settings.wording_third_model} /></label></div>
-          <p class="muted">The third model is loaded on demand. If it cannot start, skipped words are still put back and the rewordings wait for a later night.</p>
+          <div class="columns"><label>Second speech model <span>listens to the whole video once</span><input type="text" required maxlength="200" bind:value={settings.wording_second_model} /></label></div>
         </div>
       </section>
       <div class="save"><button class="primary" type="submit" disabled={saving}>{saving ? 'Saving…' : 'Save settings'}</button></div>

@@ -232,8 +232,8 @@ class SyncScheduler:
         wording = self.store.get_settings()
         unscored: set[str] = set()
         if wording["subtitle_wording"] != "off":
-            # Subtitles in sync whose wording was never scored get one, a few per night; edited and half-merged ones are
-            # merged (or finished) when wording is on fix.
+            # Subtitles in sync whose wording was never scored get one, a few per night; edited ones are
+            # merged when wording is on fix.
             merging = wording["subtitle_wording"] == "fix"
             for row in self.ledger.wording_candidates():
                 if wording_due(row, float(wording["wording_bar"]), merging, True):
