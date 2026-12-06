@@ -82,7 +82,6 @@ class SettingsPatch(BaseModel):
     subtitle_wording: Literal["off", "report", "fix"] | None = None
     wording_bar: float | None = Field(default=None, ge=0.80, le=1.0)
     wording_second_model: str | None = Field(default=None, min_length=1, max_length=200)
-    wording_third_model: str | None = Field(default=None, max_length=200)
     sync_window_start: str | None = None
     sync_window_end: str | None = None
     sync_bazarr_daily_cap: int | None = Field(default=None, ge=0, le=1000, strict=True)
@@ -167,7 +166,6 @@ async def ready_model(app: FastAPI, model: str, task: str, wait: EngineWait) -> 
 
 
 FALLBACK_WAIT_SECONDS = 90  # a fallback model that will not start is dropped quickly, unlike the engine itself
-WORDING_WAIT_SECONDS = 90  # the wording merge waits this long for a model that is not loaded (it can be tried again later)
 INSPECT_WAIT_SECONDS = 720  # longer than the 600 s idle timeout of llama-swap's big chat models; callers allow 30 minutes
 
 
@@ -203,12 +201,7 @@ def make_processor(app: FastAPI, store: Store):
             async def engine_for(model: str) -> Engine:
                 found = await ready_model(app, model, "transcribe", make_wait(settings, waiting))
                 return Engine(settings, runtime=found["runtime"], architecture=found["architecture"], on_wait=waiting)
-            short = {**settings, "engine_wait_seconds": min(float(settings.get("engine_wait_seconds", ENGINE_WAIT_SECONDS)), WORDING_WAIT_SECONDS)}
-
-            async def engine_for_wording(model: str) -> Engine:
-                found = await ready_model(app, model, "transcribe", make_wait(short, waiting))  # the large model is loaded on demand: wait briefly
-                return Engine(short, runtime=found["runtime"], architecture=found["architecture"], on_wait=waiting)
-            return await run_sync_job(app, job, progress, DATA_DIR, engine_for, engine_for_wording)  # listens to the audio; lowest priority
+            return await run_sync_job(app, job, progress, DATA_DIR, engine_for)  # listens to the audio; lowest priority
         if job["task"] == "inspect":
             gate_settings = {**settings, "engine_wait_seconds": min(float(settings.get("engine_wait_seconds", ENGINE_WAIT_SECONDS)), INSPECT_WAIT_SECONDS)}
 

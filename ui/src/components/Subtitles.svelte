@@ -30,7 +30,7 @@
   const folder = (path: string) => path.split('/').slice(-4, -1).join(' / ');
   const clock = (seconds: number) => { const s = Math.round(seconds); const h = Math.floor(s / 3600); const m = Math.floor((s % 3600) / 60); return (h ? `${h}:${String(m).padStart(2, '0')}` : String(m)) + ':' + String(s % 60).padStart(2, '0'); };
   const percent = (share: number) => `${Math.round(share * 100)}%`;
-  const wordingLabels: Record<WordingState, string> = { ok: 'Matches the speech', edited: 'Edited wording', matched: 'Matched to the speech', unchanged: 'Wording kept', partial: 'Partly matched' };
+  const wordingLabels: Record<WordingState, string> = { ok: 'Matches the speech', edited: 'Edited wording', matched: 'Matched to the speech', unchanged: 'Wording kept' };
   const wordingOf = (item: SyncItem): { state: WordingState; info: SyncWording } | null => item.wording_state && item.wording ? { state: item.wording_state, info: item.wording } : null;
   const mergeable = (item: SyncItem) => (item.status === 'in_sync' || item.status === 'fixed') && !!item.wording_state && item.wording_state !== 'ok' && item.wording_state !== 'matched';
   const spotResult = (status: string) => status === 'ok' ? 'matches' : status === 'nospeech' ? 'no speech here' : status === 'nomatch' ? 'does not match' : 'unclear';
@@ -98,7 +98,7 @@
     <div class="counts" role="group" aria-label="Filter by result">
       <button type="button" class:selected={filter === '' && !edited} aria-pressed={filter === '' && !edited} onclick={() => choose('')}><strong>{overview.total}</strong><span>All subtitles</span></button>
       {#if overview.wording.mode !== 'off'}
-        <button type="button" class:selected={edited} aria-pressed={edited} onclick={chooseEdited}><strong>{overview.wording.counts.edited + overview.wording.counts.partial}</strong><span>Edited wording</span></button>
+        <button type="button" class:selected={edited} aria-pressed={edited} onclick={chooseEdited}><strong>{overview.wording.counts.edited}</strong><span>Edited wording</span></button>
       {/if}
       {#each shown as status (status)}
         <button type="button" class:selected={filter === status && !edited} class:alert={status === 'attention' && (counts?.[status] ?? 0) > 0} aria-pressed={filter === status && !edited} onclick={() => choose(status)}><strong>{counts?.[status] ?? 0}</strong><span>{labels[status]}</span></button>
@@ -128,7 +128,7 @@
           {#if wordingOf(item)}
             {@const w = wordingOf(item)!}
             <p class="wording"><strong>{wordingLabels[w.state]}.</strong> {percent(w.info.heard)} of the spoken words are in the subtitle{w.info.extra >= 0.02 ? `; ${percent(w.info.extra)} of its words were not heard` : ''}.
-              {#if w.info.detail && (w.state === 'matched' || w.state === 'partial' || w.state === 'unchanged' || w.state === 'edited')}{w.info.detail}{/if}</p>
+              {#if w.info.detail && (w.state === 'matched' || w.state === 'unchanged' || w.state === 'edited')}{w.info.detail}{/if}</p>
           {/if}
           {#if item.actions.length}<ul class="actions-list">{#each item.actions as action}<li>{action}</li>{/each}</ul>{/if}
           {#if item.verdict?.spots?.length}
@@ -144,7 +144,7 @@
             <button type="button" class="secondary" onclick={() => check(item)} disabled={!!busy}>Check</button>
             {#if item.status !== 'in_sync' && item.status !== 'pending' && item.status !== 'review'}<button type="button" class="secondary" onclick={() => fix(item)} disabled={!!busy}>Fix</button>{/if}
             {#if mergeable(item)}<button type="button" class="secondary" onclick={() => wording(item)} disabled={!!busy}>Match wording to speech</button>{/if}
-            {#if undoable.includes(item.status) || item.wording_state === 'matched' || item.wording_state === 'partial'}<button type="button" class="secondary danger" onclick={() => undo(item)} disabled={!!busy}>Undo</button>{/if}
+            {#if undoable.includes(item.status) || item.wording_state === 'matched'}<button type="button" class="secondary danger" onclick={() => undo(item)} disabled={!!busy}>Undo</button>{/if}
             {#if item.job_id}<span class="muted">Changed by job {item.job_id.slice(0, 8)}</span>{/if}
           </div>
         </article>

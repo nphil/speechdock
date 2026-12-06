@@ -224,6 +224,34 @@ async def test_unknown_language_is_detected_first_then_recognized_in_that_langua
     assert speech_mod.PARAKEET_MODEL not in engines
 
 
+async def test_a_window_refused_for_a_second_model_has_no_words_from_it_but_the_first_model_must_answer(monkeypatch, tmp_path):
+    async def extract(video, audio, extra, work, duration, progress):
+        (work / "a.pcm").write_bytes(b"\0" * 8)
+        return work / "a.pcm", None, None
+    monkeypatch.setattr(speech_mod.media, "extract", extract)
+    monkeypatch.setattr(speech_mod.windows, "window_bounds", lambda pcm: [(0, RATE * 10), (RATE * 10, RATE * 20)])
+    monkeypatch.setattr(speech_mod.windows, "read_window", lambda pcm, begin, end: b"w%d" % begin)
+
+    class Picky(StubEngine):
+        async def transcribe_words(self, wav, model, language):
+            if wav == b"w0" and self.tag == self.refuses:
+                raise engine_mod.ResponseRejected("Invalid or overlapping subtitle timings")
+            return await super().transcribe_words(wav, model, language)
+
+    async def engine_for(model):
+        return Picky(model)
+
+    async def progress(fraction):
+        pass
+    speech = EngineSpeech(engine_for, vad_model="unused.onnx", workdir=tmp_path)
+    Picky.refuses = "second"
+    first, second = await speech.track_models(tmp_path / "v.mkv", AUDIO, "en", 20.0, progress, [None, "second"])
+    assert [w.start for w in first] == [0.5, 10.5] and [w.start for w in second] == [10.5]
+    Picky.refuses = speech_mod.PARAKEET_MODEL
+    with pytest.raises(engine_mod.ResponseRejected):
+        await speech.track_models(tmp_path / "v.mkv", AUDIO, "en", 20.0, progress, [None, "second"])
+
+
 async def test_vad_starts_each_clip_fresh_and_returns_regions(monkeypatch):
     seen = []
 

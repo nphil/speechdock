@@ -175,7 +175,9 @@ class EngineSpeech:
     async def track_models(self, video: Path, audio: dict, language: str, duration: float | None,
                            progress: Callable[[float], Awaitable[None]], models: list[str | None]) -> list[list[Word]]:
         """The caption pipeline's way: read the track once, cut it at quiet points, recognize window by window, once
-        per model (None: the usual one for ``language``)."""
+        per model (None: the usual one for ``language``). The first model must answer every window; a window a later
+        model's answer is refused for (Whisper's cue timings fail the engine's checks now and then) just has no
+        words from that model."""
         if self.workdir is not None:
             self.workdir.mkdir(parents=True, exist_ok=True)  # the data volume starts without it
         work = Path(tempfile.mkdtemp(prefix="sync-", dir=self.workdir))
@@ -189,12 +191,18 @@ class EngineSpeech:
             bounds = await asyncio.to_thread(windows.window_bounds, pcm)
             results: list[list[Word]] = []
             steps, done = len(bounds) * len(models), 0
-            for model in models:
+            for number, model in enumerate(models):
                 words: list[Word] = []
                 for begin, end in bounds:
                     wav = await asyncio.to_thread(windows.read_window, pcm, begin, end)
                     offset = begin / RATE
-                    words.extend(Word(w.start + offset, w.end + offset, w.text, w.prob) for w in await self._words(wav, language, model))
+                    try:
+                        found = await self._words(wav, language, model)
+                    except engine_mod.ResponseRejected:
+                        if number == 0:
+                            raise
+                        found = []
+                    words.extend(Word(w.start + offset, w.end + offset, w.text, w.prob) for w in found)
                     done += 1
                     await progress(0.4 + 0.6 * done / steps)
                 results.append(words)

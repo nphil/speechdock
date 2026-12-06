@@ -20,8 +20,8 @@ def lab(tmp_path, monkeypatch):
     found.streams = [audio(1, "eng", True)]
     found.title.original = "English"
     found.calls = []
-    found.outcome = lambda: Outcome("matched", "Added 2 skipped words, reworded 1 spot (0 left as written); 90% -> 96% of the spoken words.", MERGED,
-                                    {"added": 2, "reworded": 1, "not_confirmed": 0, "heard_before": 0.9, "heard_after": 0.96, "extra_after": 0.02})
+    found.outcome = lambda: Outcome("matched", "Added 2 skipped words; 90% -> 96% of the spoken words.", MERGED,
+                                    {"added": 2, "heard_before": 0.9, "heard_after": 0.96, "extra_after": 0.02})
     found.heard = 0.9
 
     def scored(subtitle):
@@ -29,7 +29,7 @@ def lab(tmp_path, monkeypatch):
     found.check_result = scored
 
     async def match(video, subtitle, verdict, **kw):
-        found.calls.append((subtitle.read_text(), kw["second_model"], kw["third_model"], kw["audio"]["index"]))
+        found.calls.append((subtitle.read_text(), kw["second_model"], kw["audio"]["index"]))
         result = found.outcome()
         if isinstance(result, Exception):
             raise result
@@ -54,8 +54,8 @@ async def test_fix_mode_merges_through_the_journal_and_undo_puts_the_original_ba
     lab.settings(subtitle_wording="fix")
     result = await lab.run()
     assert lab.sub.read_text() == MERGED and lab.row()["status"] == "in_sync" and lab.row()["wording_state"] == "matched"
-    assert lab.row()["wording"]["reworded"] == 2 - 1 and lab.row()["wording"]["heard"] == 0.96
-    assert lab.calls[0][1:] == ("speechdock-small", "speechdock-large-v3-q5_0", 1)
+    assert lab.row()["wording"]["added"] == 2 and lab.row()["wording"]["heard"] == 0.96
+    assert lab.calls[0][1:] == ("speechdock-small", 1)
     assert tidy.undo(result["journal"]) and lab.sub.read_text() == "original"
 
 
@@ -97,27 +97,25 @@ async def test_the_merge_only_listens_to_english(lab):
     assert lab.calls == [] and lab.row()["wording_state"] == "edited"
 
 
-async def test_a_half_merged_subtitle_is_picked_up_again_and_finished(lab):
-    lab.settings(subtitle_wording="fix")
-    lab.outcome = lambda: Outcome("partial", "1 rewording waits.", MERGED, {"added": 2, "candidates": 1, "heard_before": 0.9, "heard_after": 0.93})
-    await lab.run()
-    assert lab.row()["wording_state"] == "partial" and lab.sub.read_text() == MERGED
-    assert wording_due(lab.row(), 0.97, True, True) and not wording_due(lab.row(), 0.97, False, True)
-    lab.outcome = lambda: Outcome("matched", "done", "final", {"added": 0, "reworded": 1, "heard_before": 0.93, "heard_after": 0.97})
-    await lab.run(job_id="job2")  # an ordinary automatic run: the row is due again though the file is unchanged
-    assert lab.sub.read_text() == "final" and lab.row()["wording_state"] == "matched"
+def test_an_old_partial_row_is_read_as_matched(tmp_path):
+    db = sqlite3.connect(tmp_path / "old.db")
+    ledger = SyncLedger(db)
+    ledger.db.execute("INSERT INTO subtitle_sync(subtitle,video,kind,status,wording_state,updated_at) VALUES('/a.srt','/a.mkv','orig','in_sync','partial','t')")
+    ledger.db.commit()
+    assert ledger.get("/a.srt")["wording_state"] == "partial"
+    assert SyncLedger(db).get("/a.srt")["wording_state"] == "matched"
 
 
 def test_what_the_sweep_looks_at_again():
     def row(state, **record):
         return {"status": "in_sync", "wording_state": state, "wording": record or None}
-    assert wording_due(row(None), 0.97, False, True) and not wording_due(row(None), 0.97, False, False)
-    assert wording_due(row("edited", heard=0.9), 0.97, True, True)
-    assert not wording_due(row("edited", heard=0.9, attempted=True), 0.97, True, True)  # tried, nothing could be confirmed
-    assert not wording_due(row("edited", heard=0.6), 0.97, True, True)  # not the same script
-    assert wording_due(row("edited", heard=0.6, retry=True), 0.97, True, True)  # the model was not available
-    assert not wording_due(row("matched", heard=0.99), 0.97, True, True) and not wording_due(row("ok", heard=0.99), 0.97, True, True)
-    assert not wording_due({"status": "out_of_sync", "wording_state": None, "wording": None}, 0.97, True, True)
+    assert wording_due(row(None), 0.95, False, True) and not wording_due(row(None), 0.95, False, False)
+    assert wording_due(row("edited", heard=0.9), 0.95, True, True)
+    assert not wording_due(row("edited", heard=0.9, attempted=True), 0.95, True, True)  # tried, nothing could be confirmed
+    assert not wording_due(row("edited", heard=0.6), 0.95, True, True)  # not the same script
+    assert wording_due(row("edited", heard=0.6, retry=True), 0.95, True, True)  # the model was not available
+    assert not wording_due(row("matched", heard=0.99), 0.95, True, True) and not wording_due(row("ok", heard=0.99), 0.95, True, True)
+    assert not wording_due({"status": "out_of_sync", "wording_state": None, "wording": None}, 0.95, True, True)
 
 
 async def test_the_sweep_scores_old_rows_gradually_and_merges_edited_ones_in_fix_mode(lab, monkeypatch):
