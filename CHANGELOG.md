@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.7 — 2026-12-05
+
+- Re-placing a messy subtitle line by line works on a fresh install: the working folder is created before use (it failed with "No such file or directory: /data/sync-work/...").
+
 ## 0.7.6 — 2026-12-05
 
 - A dub caption 10 s or more from the English audio while it agrees with the translation (a separate file) points at the English audio track, not the caption: it is reported as needing attention ("replace this download") and nothing is shifted. Seen on My Hero Academia S06E21 (39.6 s).
