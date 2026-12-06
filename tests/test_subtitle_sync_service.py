@@ -204,6 +204,21 @@ async def test_a_timing_only_offset_the_dub_captions_confirm_is_fixed(lab):
     assert result["items"][0]["status"] == "fixed" and lab.sub.read_text() == GOOD
 
 
+async def test_a_release_dub_caption_is_heard_against_the_english_audio_and_then_vouches_for_the_translation(lab):
+    # My Hero Academia from Kitsune: the dub caption came with the release. It is checked by matching words in the
+    # English audio; once heard in sync it shows the timing-only "5 s late" for the translation was wrong.
+    lab.settings(subtitle_sync="fix")
+    lab.sub.write_text(timed())
+    dub = lab.video.with_name(lab.video.stem + ".en.cc.srt")
+    dub.write_text(timed(0.1))
+    lab.check_result = lambda subtitle: (SyncVerdict("in_sync", "heard", "text") if subtitle == dub
+                                         else SyncVerdict("offset", "5 s late", "timing", 5.0))
+    result = await lab.run()
+    assert [(lang, index) for _, lang, index, _ in lab.checks] == [("en", 2), ("ja", 1)]  # dub first, on its own track
+    assert {item["subtitle"]: item["status"] for item in result["items"]} == {str(dub): "in_sync", str(lab.sub): "in_sync"}
+    assert lab.repairs == [] and result["journal"] == []
+
+
 async def test_reporting_changes_nothing_and_fixing_later_reuses_what_was_heard(lab):
     lab.check_result = lambda subtitle: verdict("offset")
     lab.repair_result = lambda subtitle, found: Repair(GOOD, "shift", verdict("in_sync"), "ok")

@@ -59,6 +59,10 @@ class SyncLedger:
         self.db.row_factory = sqlite3.Row
         self._lock = threading.RLock()
         self.db.executescript(_SCHEMA)
+        # 0.7.0-0.7.4 checked dub captions against the original-language audio (timing only) and left unconfirmed
+        # timing-only readings for review: check both again now that dub captions are heard against the English dub.
+        self.db.execute("UPDATE subtitle_sync SET status='pending' WHERE (kind='cc' AND json_extract(verdict,'$.mode')='timing') "
+                        "OR (status='review' AND detail LIKE 'The timing-only check read:%')")
         self.db.commit()
 
     @staticmethod

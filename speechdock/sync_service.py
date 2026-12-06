@@ -189,16 +189,19 @@ class Run:
         self.anime = False
         self.audio: dict
         self.audio_lang = "und"
+        self.english: dict | None = None  # the English track, for dub captions
         self.fix = False
         self.speech = None
         self.part = (0.0, 1.0)
 
     # ------------------------------------------------------------------ calls into the checker
-    def _kw(self, anime: bool | None = None) -> dict:
+    def _kw(self, kind: str = "orig", anime: bool | None = None) -> dict:
         from .sync import EngineSpeech
         if self.speech is None:
             self.speech = EngineSpeech(self.engine_for, workdir=self.data_dir / "sync-work")
-        return {"audio": self.audio, "audio_lang": self.audio_lang, "sub_lang": "en", "anime": self.anime if anime is None else anime,
+        # A dub caption follows the English dub: listen to that track and match words, never the original language.
+        audio, lang = (self.english, "en") if kind == "cc" and self.english else (self.audio, self.audio_lang)
+        return {"audio": audio, "audio_lang": lang, "sub_lang": "en", "anime": self.anime if anime is None else anime,
                 "speech": self.speech}
 
     async def _progress(self, fraction: float | None = None) -> None:
@@ -208,13 +211,13 @@ class Run:
             start, end = self.part
             await self.progress(start + (end - start) * max(0.0, min(1.0, fraction)))
 
-    async def check(self, subtitle: Path):
+    async def check(self, subtitle: Path, kind: str = "orig"):
         from . import sync
-        return await sync.check(self.video, subtitle, progress=self._progress, **self._kw())
+        return await sync.check(self.video, subtitle, progress=self._progress, **self._kw(kind))
 
-    async def repair(self, subtitle: Path, verdict):
+    async def repair(self, subtitle: Path, verdict, kind: str = "orig"):
         from . import sync
-        return await sync.repair(self.video, subtitle, verdict, progress=self._progress, **self._kw())
+        return await sync.repair(self.video, subtitle, verdict, progress=self._progress, **self._kw(kind))
 
     # ------------------------------------------------------------------ the job
     async def run(self) -> dict:
@@ -230,7 +233,8 @@ class Run:
         if self.job["source"] == "sweep" and not in_window(datetime.now(), settings["sync_window_start"], settings["sync_window_end"]):
             return {"result_json": {**result, "skipped": "Outside the nightly window; it is checked on a later night."}, "duration_seconds": None}
         self.fix = action == "fix" or (action == "auto" and mode == "fix")
-        subtitles = eligible(self.video, self.app.state.ledger)
+        # Dub captions first: one heard in sync becomes the timing reference for the translation (confirm_timing).
+        subtitles = sorted(eligible(self.video, self.app.state.ledger), key=lambda item: item[1] != "cc")
         if request.get("subtitle"):
             subtitles = [(path, kind) for path, kind in subtitles if str(path) == request["subtitle"]]
             if not subtitles:
@@ -284,6 +288,7 @@ class Run:
         if picked is None:
             raise Attention("The video has no audio track to listen to.")
         self.audio, self.audio_lang = picked
+        self.english = media.pick_english_audio(probed["streams"])
         self.duration = probed["duration"]
 
     @staticmethod
@@ -298,12 +303,16 @@ class Run:
     def confirm_timing(self, subtitle: Path, verdict):
         """A timing-only verdict (foreign audio: speech pattern against subtitle pattern) is acted on only when a
         second reference agrees. It misfires on dense anime dialogue: My Hero Academia S06E21 read "5 s late" while
-        its lines sat on the English dub's to within a second. The reference is SpeechDock's own dub caption, timed
-        from the English audio of the same video."""
+        its lines sat on the English dub's to within a second. The reference is the video's dub caption when its
+        timing is known good: SpeechDock wrote it from the English audio, or it was checked against that audio by
+        listening (text mode) and found in sync."""
         if verdict.mode != "timing" or verdict.kind in ("in_sync", "review"):
             return verdict
         dub = self.video.with_name(self.video.stem + ".en.cc.srt")
-        if dub != subtitle and self.app.state.ledger.is_owned(dub):
+        heard = self.ledger.get(dub) if dub != subtitle else None
+        trusted = dub != subtitle and (self.app.state.ledger.is_owned(dub) or (
+            heard is not None and heard["status"] in ("in_sync", "fixed") and self.ledger.unchanged(heard, dub, self.video)))
+        if trusted:
             gap, share = dub_gap(parse_subtitle(subtitle.read_bytes()), parse_subtitle(dub.read_bytes()))
             if share >= 0.6:
                 if abs(gap) <= NOTICEABLE:
@@ -318,7 +327,7 @@ class Run:
         if stored is not None:
             verdict = verdict_from(stored["verdict"])  # found out of sync while only reporting; now it is to be fixed
         else:
-            verdict = await self.check(subtitle)
+            verdict = await self.check(subtitle, kind)
         verdict = self.confirm_timing(subtitle, verdict)  # small files; the caption ledger is used from this thread
         data = dataclasses.asdict(verdict)
         if verdict.kind == "in_sync":
@@ -342,7 +351,7 @@ class Run:
         if not os.access(subtitle.parent, os.W_OK | os.X_OK):
             raise Attention("The media folder is read-only for SpeechDock, so nothing was changed.")
         if verdict.kind in FIXABLE:
-            fixed = await self.repair(subtitle, verdict)
+            fixed = await self.repair(subtitle, verdict, kind)
             if fixed.srt and fixed.verified and fixed.verified.kind == "in_sync":
                 self.journal.write(subtitle, fixed.srt.encode("utf-8"), f"re-timed ({fixed.method}): {verdict.detail}")
                 actions.append(f"Re-timed ({fixed.method}): {fixed.detail}")
