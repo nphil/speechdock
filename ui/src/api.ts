@@ -34,18 +34,21 @@ export interface Job {
   tidy?: Tidy | null;
   sync?: SyncReport | null;
 }
-export interface Settings { engine_url: string; transcription_model: string; translation_model: string; detection_model: string; inference_timeout_seconds: number; connect_timeout_seconds: number; max_upload_mb: number; retention_days: number; default_language: string; auto_captions: boolean; auto_tidy: boolean; subtitle_sync: 'off' | 'report' | 'fix'; sync_window_start: string; sync_window_end: string; sync_bazarr_daily_cap: number; quarantine_retention_days: number }
+export interface Settings { engine_url: string; transcription_model: string; translation_model: string; detection_model: string; inference_timeout_seconds: number; connect_timeout_seconds: number; max_upload_mb: number; retention_days: number; default_language: string; auto_captions: boolean; auto_tidy: boolean; subtitle_sync: 'off' | 'report' | 'fix'; subtitle_wording: 'off' | 'report' | 'fix'; wording_bar: number; wording_second_model: string; wording_third_model: string; sync_window_start: string; sync_window_end: string; sync_bazarr_daily_cap: number; quarantine_retention_days: number }
 export interface Tidy { video?: string; anime?: boolean; written: string[]; renamed: [string, string][]; quarantined: string[]; pending: string[]; errors: string[]; notes?: string[]; plex_refreshed?: boolean }
 export type SyncStatus = 'in_sync' | 'fixed' | 'replaced' | 'generated' | 'out_of_sync' | 'attention' | 'review' | 'undone' | 'pending';
 export interface SyncSpot { t: number; status: string; mode: string | null; offset: number | null; note: string }
 export interface SyncVerdict { kind: string; detail: string; mode: string; offset?: number | null; slope?: number | null; segments?: [number, number][] | null; spots: SyncSpot[] }
+export type WordingState = 'ok' | 'edited' | 'matched' | 'unchanged' | 'partial';
+export interface SyncWording { heard: number; extra: number; words: number; detail?: string; base?: string; added?: number; reworded?: number; not_confirmed?: number; candidates?: number; heard_before?: number }
 export interface SyncItem {
   subtitle: string; video: string; kind: 'orig' | 'cc'; status: SyncStatus; detail: string; verdict: SyncVerdict | null; actions: string[];
-  job_id: string | null; checked_at: string | null; updated_at: string; unchanged?: boolean;
+  wording_state?: WordingState | '' | null; wording?: SyncWording | null; job_id: string | null; checked_at: string | null; updated_at: string; unchanged?: boolean;
 }
 export interface SyncReport { video?: string; action?: string; skipped?: string; anime?: boolean; audio?: { index: number; language: string; codec: string | null } | null; items: SyncItem[]; journal?: unknown[]; plex_refreshed?: boolean }
 export interface SyncOverview {
   mode: 'off' | 'report' | 'fix'; window: [string, string]; in_window: boolean; counts: Record<SyncStatus, number>; total: number;
+  wording: { mode: 'off' | 'report' | 'fix'; bar: number; counts: Record<WordingState, number> };
   queue: Record<string, number>; last_scan: { at: string; videos: number; subtitles: number; pending: number; removed: number } | null;
   ranking: { at: string; titles: number } | null; bazarr_downloads_today: number; bazarr_daily_cap: number; plex: boolean; notifications: boolean;
 }
@@ -102,9 +105,10 @@ export const api = {
   deleteJob: (id: string) => request<{deleted: boolean}>(jobPath(id) + '?confirm=true', {method:'DELETE'}),
   resultUrl: (id: string, format: 'srt' | 'vtt' | 'txt') => jobPath(id) + '/result?format=' + format,
   syncStatus: () => request<SyncOverview>('/api/subtitles/sync/status'),
-  syncList: (status: string, search: string, limit = 25, offset = 0) => { const q = new URLSearchParams({ limit: String(limit), offset: String(offset) }); if (status) q.set('status', status); if (search) q.set('search', search); return request<{ items: SyncItem[]; total: number }>('/api/subtitles/sync/list?' + q); },
+  syncList: (status: string, search: string, limit = 25, offset = 0, wording = '') => { const q = new URLSearchParams({ limit: String(limit), offset: String(offset) }); if (status) q.set('status', status); if (search) q.set('search', search); if (wording) q.set('wording', wording); return request<{ items: SyncItem[]; total: number }>('/api/subtitles/sync/list?' + q); },
   syncCheck: (path: string, subtitle: string) => request<SyncQueued>('/api/subtitles/sync/check', json('POST', { path, subtitle })),
   syncFix: (path: string, subtitle: string) => request<SyncQueued>('/api/subtitles/sync/fix', json('POST', { path, subtitle })),
+  syncWording: (path: string, subtitle: string) => request<SyncQueued>('/api/subtitles/sync/wording', json('POST', { path, subtitle })),
   syncUndo: (subtitle: string) => request<{ undone: number }>('/api/subtitles/sync/undo', json('POST', { subtitle })),
   syncMostWatched: () => request<{ titles: { title: string; plays: number; queued: number }[]; queued: number }>('/api/subtitles/sync/most-watched', json('POST', {})),
   syncScan: () => request<{ videos: number; subtitles: number; pending: number; removed: number }>('/api/subtitles/sync/scan', { method: 'POST' }),

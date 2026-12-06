@@ -162,6 +162,22 @@
           <div class="columns"><label>Bazarr downloads <span>per day, at most</span><input type="number" required min="0" max="1000" step="1" bind:value={settings.sync_bazarr_daily_cap} /></label><label>Keep quarantined files <span>days</span><input type="number" required min="1" max="3650" step="1" bind:value={settings.quarantine_retention_days} /></label></div>
         </div>
       </section>
+      <section class="group" aria-labelledby="wording-heading">
+        <div class="group-intro"><h2 id="wording-heading">Subtitle wording</h2><p>How closely each English subtitle follows the words that are actually spoken. Subtitles often leave words out; SpeechDock can put back only the words independent speech models agree on, and never removes a subtitle word.</p></div>
+        <div class="fields">
+          <label>Subtitle wording
+            <select bind:value={settings.subtitle_wording}>
+              <option value="off">Do not score the wording</option>
+              <option value="report">Score and report only</option>
+              <option value="fix">Score and match the wording</option>
+            </select>
+            <span>Matching changes only words two or three models agree on. The original is kept in quarantine and every change can be undone.</span>
+          </label>
+          <label>Leave a subtitle alone at or above <span>share of spoken words it contains</span><input type="number" required min="0.8" max="1" step="0.01" bind:value={settings.wording_bar} /></label>
+          <div class="columns"><label>Second speech model <span>listens to the whole video once</span><input type="text" required maxlength="200" bind:value={settings.wording_second_model} /></label><label>Third speech model <span>hears only short clips; empty means words are never reworded</span><input type="text" maxlength="200" bind:value={settings.wording_third_model} /></label></div>
+          <p class="muted">The third model is loaded on demand. If it cannot start, skipped words are still put back and the rewordings wait for a later night.</p>
+        </div>
+      </section>
       <div class="save"><button class="primary" type="submit" disabled={saving}>{saving ? 'Saving…' : 'Save settings'}</button></div>
     </form>
   {/if}

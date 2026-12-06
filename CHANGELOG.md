@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.0 — 2026-12-06
+
+- Subtitle wording score: every English subtitle checked against English audio is scored for how many of the clearly spoken words it contains and how many of its own words were not heard. The Subtitles page shows it, with an **Edited wording** count and filter; the sync ledger and API carry `wording_state` and `wording`.
+- Verbatim merge (`subtitle_wording`: off, report, fix; **Match wording to speech** per subtitle; `POST /api/subtitles/sync/wording`): words the subtitle skipped are put back when Parakeet and a second model (`wording_second_model`) both heard them, and a differently worded spot is corrected only when a third model (`wording_third_model`) confirms it on a short clip. Subtitle words are never deleted; songs, labels, signs and styling are untouched; cue times never change; Undo restores the original. If the third model cannot start the insertions are kept and the rest is retried later (*Partly matched*).
+- New settings: `subtitle_wording`, `wording_bar`, `wording_second_model`, `wording_third_model`. The nightly sweep scores subtitles from older versions gradually and, in fix mode, merges edited ones.
+
 ## 0.7.7 — 2026-12-05
 
 - Re-placing a messy subtitle line by line works on a fresh install: the working folder is created before use (it failed with "No such file or directory: /data/sync-work/...").
