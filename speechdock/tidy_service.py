@@ -21,7 +21,7 @@ from .watch import Library, sources
 
 log = logging.getLogger("speechdock.tidy")
 TASK_NAMES = {"captions": "Dub caption", "inspect": "Audio inspection", "prune": "Audio pruning", "tidy": "Subtitle tidy-up",
-              "transcribe": "Transcription", "translate": "Translation", "detect": "Language detection"}
+              "sync": "Subtitle sync check", "transcribe": "Transcription", "translate": "Translation", "detect": "Language detection"}
 
 
 class TidyBody(BaseModel):
@@ -79,6 +79,12 @@ async def run_tidy_job(app: FastAPI, job: dict, progress, data_dir: Path) -> dic
         await jobs.submit_captions(source="tidy", path=str(video), force=forced, model=model)
         await jobs.submit_tidy(source="tidy", path=str(video), anime=anime, after_captions=True)
         report["notes"].append("Queued a dub caption job and a second tidy-up after it.")
+    elif app.state.store.get_settings()["subtitle_sync"] != "off":
+        # The subtitles are as tidy as they will get: check them against the audio (waits behind everything else)
+        try:
+            await app.state.jobs.submit_sync(source="tidy", path=str(video), action="auto", anime=anime)
+        except QueueFull:
+            report["notes"].append("The sync check could not be queued (the queue is full); the nightly sweep will check it.")
     if report["written"] or report["renamed"] or report["quarantined"]:
         report["plex_refreshed"] = await plex.refresh_folder(str(video.parent))
     await progress(1.0)
@@ -138,10 +144,10 @@ def attach_tidy_routes(app: FastAPI) -> None:
     @router.post("/undo/{job_id}")
     async def undo(request: Request, job_id: str):
         job = request.app.state.store.get_job(job_id, internal=True)
-        if job is None or job["task"] != "tidy":
-            raise HTTPException(404, "No subtitle tidy-up job with that id")
+        if job is None or job["task"] not in ("tidy", "sync"):
+            raise HTTPException(404, "No subtitle tidy-up or sync job with that id")
         if job["status"] != "completed" or not job.get("result_json"):
-            raise HTTPException(409, "Only a completed tidy-up can be undone")
+            raise HTTPException(409, "Only a completed job can be undone")
         entries = job["result_json"].get("journal") or []
         return {"undone": await asyncio.to_thread(tidy.undo, entries), "entries": len(entries)}
 

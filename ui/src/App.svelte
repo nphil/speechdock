@@ -1,13 +1,14 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { Activity as ActivityIcon, Boxes, Settings as SettingsIcon, Cpu, Plus } from 'lucide-svelte';
+  import { Activity as ActivityIcon, Boxes, Captions, Settings as SettingsIcon, Cpu, Plus } from 'lucide-svelte';
   import Activity from './components/Activity.svelte';
   import Upload from './components/Upload.svelte';
   import Models from './components/Models.svelte';
   import Settings from './components/Settings.svelte';
+  import Subtitles from './components/Subtitles.svelte';
   import { api, type Overview } from './api';
 
-  type Page = 'activity' | 'models' | 'settings';
+  type Page = 'activity' | 'subtitles' | 'models' | 'settings';
   let page: Page = 'activity';
   let overview: Overview | null = null;
   let overviewError = '';
@@ -42,6 +43,7 @@
     </a>
     <nav class="nav" aria-label="Primary navigation">
       <button class:current={page === 'activity'} aria-current={page === 'activity' ? 'page' : undefined} onclick={() => navigate('activity')}><ActivityIcon size={20} aria-hidden="true" />Activity</button>
+      <button class:current={page === 'subtitles'} aria-current={page === 'subtitles' ? 'page' : undefined} onclick={() => navigate('subtitles')}><Captions size={20} aria-hidden="true" />Subtitles</button>
       <button class:current={page === 'models'} aria-current={page === 'models' ? 'page' : undefined} onclick={() => navigate('models')}><Boxes size={20} aria-hidden="true" />Models</button>
       <button class:current={page === 'settings'} aria-current={page === 'settings' ? 'page' : undefined} onclick={() => navigate('settings')}><SettingsIcon size={20} aria-hidden="true" />Settings</button>
     </nav>
@@ -56,6 +58,7 @@
       <div class="mobile-upload-link"><a href="#new-job"><Plus size={18} aria-hidden="true" /> New job</a></div>
       {#if overview?.warnings.length}<div class="warnings" role="status">{#each overview.warnings as warning}<p>{warning}</p>{/each}</div>{/if}
       {#key activityVersion}<Activity />{/key}
+    {:else if page === 'subtitles'}<Subtitles />
     {:else if page === 'models'}<Models />
     {:else}<Settings />{/if}
   </main>

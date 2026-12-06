@@ -99,19 +99,34 @@ class Library:
                 start += 200
         return found
 
-    async def anime_folders(self) -> set[str]:
-        folders = set()
+    async def titles(self) -> dict[str, dict]:
+        """Every title Sonarr/Radarr know, by folder as those apps see it: whether it is anime, its original
+        language (a name such as "Japanese", None when unknown) and its id in its app."""
+        found: dict[str, dict] = {}
         if "sonarr" in self.sources:
             for series in await self.get(self.sources["sonarr"], "/api/v3/series"):
-                if series.get("seriesType") == "anime" and series.get("path"):
-                    folders.add(series["path"].rstrip("/"))
+                if series.get("path"):
+                    found[series["path"].rstrip("/")] = {"app": "sonarr", "id": series.get("id"), "anime": series.get("seriesType") == "anime",
+                                                         "original": (series.get("originalLanguage") or {}).get("name")}
         if "radarr" in self.sources:
             for movie in await self.get(self.sources["radarr"], "/api/v3/movie"):
-                genres = set(movie.get("genres") or [])
-                japanese = (movie.get("originalLanguage") or {}).get("name") == "Japanese"
-                if movie.get("path") and ("Anime" in genres or ("Animation" in genres and japanese)):
-                    folders.add(movie["path"].rstrip("/"))
-        return folders
+                if movie.get("path"):
+                    genres = set(movie.get("genres") or [])
+                    language = (movie.get("originalLanguage") or {}).get("name")
+                    found[movie["path"].rstrip("/")] = {"app": "radarr", "id": movie.get("id"), "original": language,
+                                                        "anime": "Anime" in genres or ("Animation" in genres and language == "Japanese")}
+        return found
+
+    async def anime_folders(self) -> set[str]:
+        return {folder for folder, title in (await self.titles()).items() if title["anime"]}
+
+    async def episode_ids(self, series_id: int, path: str) -> list[int]:
+        """Sonarr's episode ids for the file at ``path`` (as Sonarr sees it); empty if Sonarr has no such file."""
+        source = self.sources["sonarr"]
+        for file in await self.get(source, "/api/v3/episodefile", {"seriesId": series_id}):
+            if (file.get("path") or "").rstrip("/") == path:
+                return sorted(e["id"] for e in await self.get(source, "/api/v3/episode", {"seriesId": series_id, "episodeFileId": file["id"]}) if e.get("id"))
+        return []
 
 
 def video_for(path: str, roots: dict[str, str]) -> Path | None:

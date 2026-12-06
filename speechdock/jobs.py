@@ -29,7 +29,7 @@ class JobConflict(ValueError):
 
 MAX_CAPTION_QUEUE = 5000
 MAX_INSPECT_QUEUE = 200  # inspections and prunings each
-PATH_TASKS = ("captions", "inspect", "prune", "tidy")  # jobs whose input is a path in a mount, not a spooled upload
+PATH_TASKS = ("captions", "inspect", "prune", "tidy", "sync")  # jobs whose input is a path in a mount, not a spooled upload
 MAX_RESTARTS = 3  # a job that keeps being cut short by restarts stops being retried
 RESTART_GAVE_UP = f"Processing was interrupted by a restart {MAX_RESTARTS} times and was not retried again"
 
@@ -219,6 +219,14 @@ class JobManager:
                                            request={"path": path, "anime": anime, "after_captions": after_captions},
                                            statuses="'queued'" if after_captions else "'queued','running'")
 
+    async def submit_sync(self, *, source: str, path: str, action: str = "auto", subtitle: str | None = None,
+                          anime: bool | None = None, force: bool = False) -> tuple[dict, bool]:
+        """Queue a subtitle sync check of one video; returns (job, created). ``action``: ``auto`` follows the
+        ``subtitle_sync`` setting, ``check`` only measures and records, ``fix`` repairs whatever is out of sync.
+        The same path with the same action already queued or running is not queued twice."""
+        return await self._submit_path_job("sync", source=source, path=path, model="sync", limit=MAX_CAPTION_QUEUE, same="action",
+                                           request={"path": path, "action": action, "subtitle": subtitle, "anime": anime, "force": force})
+
     async def _submit_path_job(self, task: str, *, source: str, path: str, model: str, request: dict, same: str | None,
                                limit: int = MAX_INSPECT_QUEUE, statuses: str = "'queued','running'") -> tuple[dict, bool]:
         async with self._lock:
@@ -314,8 +322,9 @@ class JobManager:
             self._wake.clear()
             async with self._lock:
                 # Library work (dub captions, subtitle tidy-ups) runs after Bazarr requests, inspections and prunings,
-                # in the order it was queued, so a tidy-up queued behind a caption job sees its result.
-                row = self.store.db.execute("SELECT id FROM jobs WHERE status='queued' ORDER BY (task IN ('captions','tidy')), created_at, rowid LIMIT 1").fetchone()
+                # in the order it was queued, so a tidy-up queued behind a caption job sees its result. Subtitle sync
+                # checks come last of all.
+                row = self.store.db.execute("SELECT id FROM jobs WHERE status='queued' ORDER BY (CASE WHEN task='sync' THEN 2 WHEN task IN ('captions','tidy') THEN 1 ELSE 0 END), created_at, rowid LIMIT 1").fetchone()
                 if row:
                     job_id = row[0]
                     with self.store.db:

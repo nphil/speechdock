@@ -127,7 +127,7 @@
   {#if job}
     <div class="job-title"><h3>{job.filename}</h3><span class:failed={job.status === 'failed'} class:complete={job.status === 'completed'} class="status">{job.status}</span></div>
     <dl>
-      <div><dt>Task</dt><dd>{job.task === 'captions' ? 'Dub captions' : job.task === 'inspect' ? 'Audio inspection' : job.task === 'prune' ? 'Audio pruning' : job.task === 'tidy' ? 'Subtitle tidy-up' : job.task === 'translate' ? 'Translate to English' : job.task === 'detect' ? 'Detect language' : 'Transcribe'}</dd></div>
+      <div><dt>Task</dt><dd>{job.task === 'captions' ? 'Dub captions' : job.task === 'inspect' ? 'Audio inspection' : job.task === 'prune' ? 'Audio pruning' : job.task === 'tidy' ? 'Subtitle tidy-up' : job.task === 'sync' ? 'Subtitle sync check' : job.task === 'translate' ? 'Translate to English' : job.task === 'detect' ? 'Detect language' : 'Transcribe'}</dd></div>
       <div><dt>Language</dt><dd>{job.language}</dd></div>
       <div><dt>Model</dt><dd>{job.model}</dd></div>
       <div><dt>Source</dt><dd>{job.source}</dd></div>
@@ -200,6 +200,20 @@
           {#if t.pending.length}<div class="wide"><dt>Waiting for</dt><dd>{t.pending.map(p => p === 'bazarr' ? 'Bazarr to find a subtitle' : p === 'speechdock' ? 'the dub caption measurement' : p).join(', ')}</dd></div>{/if}
           {#if t.errors.length}<div class="wide"><dt>Problems</dt><dd>{t.errors.join('; ')}</dd></div>{/if}
           {#if t.notes?.length}<div class="wide"><dt>Notes</dt><dd>{t.notes.join(' ')}</dd></div>{/if}
+        </dl>
+      </div>
+    {/if}
+    {#if job.task === 'sync' && job.sync}
+      {@const r = job.sync}
+      <div class="result">
+        <h3>Subtitle sync check</h3>
+        <dl class="report">
+          {#if r.video}<div class="wide"><dt>Video file</dt><dd class="path">{r.video}</dd></div>{/if}
+          {#if r.skipped}<div class="wide"><dt>Skipped</dt><dd>{r.skipped}</dd></div>{/if}
+          {#if r.audio}<div><dt>Listened to</dt><dd>Track #{r.audio.index} · {r.audio.language}{#if r.anime} · anime{/if}</dd></div>{/if}
+          {#each r.items as item (item.subtitle)}
+            <div class="wide"><dt>{item.subtitle.split('/').pop()}</dt><dd>{item.status.replace('_', ' ')}{#if item.detail} · {item.detail}{/if}{#if item.actions?.length}<br />{item.actions.join(' ')}{/if}</dd></div>
+          {/each}
         </dl>
       </div>
     {/if}
