@@ -208,3 +208,127 @@ def test_the_third_vote_needs_parakeets_run_and_not_the_subtitles():
     assert wording.third_confirms(plan, r, "we fixed the old radio today".split())
     assert not wording.third_confirms(plan, r, "we mended the old radio today".split())
     assert not wording.third_confirms(plan, r, "we repaired the old radio today".split())
+
+
+# ---------------------------------------------------------------- the whole match
+class Voices:
+    """The speech services: Parakeet and the second model hear ``p`` and ``w``, the third model hears ``third`` in clips."""
+
+    def __init__(self, p, w, third=None, third_error=None):
+        self.p, self.w, self.third, self.third_error = p, w, third, third_error
+        self.models, self.clips, self.t0 = None, [], 0.0
+
+    async def track_models(self, video, audio, language, duration, progress, models):
+        self.models = models
+        return [self.p, self.w]
+
+    async def clip(self, video, audio, start, length):
+        self.t0 = start
+        self.clips.append((start, length))
+        return np.zeros(int(length * 16000), dtype=np.float32)
+
+    async def transcribe(self, samples, language, model=None):
+        if self.third_error:
+            raise self.third_error
+        end = self.t0 + samples.size / 16000
+        words = [Word(x.start - self.t0, x.end - self.t0, x.text, x.prob) for x in self.third if self.t0 <= x.start < end]
+        return Transcript(words, "en", 0.99)
+
+
+def scene(third="agrees"):
+    """A subtitle that skipped two words in cue 3 and words one spot of cue 9 differently from what was said."""
+    lines = script()
+    word = lines[9][1].split()[2]
+    said_ = lines[9][1].replace(word, "mended", 1)
+    assert word != "mended"
+    heard = {3: lines[3][1].replace("the", "the really old", 1), 9: said_}
+    cues = subtitle_of(lines)
+    p = voices(lines, heard)
+    third_words = p if third == "agrees" else voices(lines, {3: heard[3]})  # the subtitle's version of cue 9
+    return lines, cues, p, third_words
+
+
+def verdict_of(cues, heard=0.9):
+    return SyncVerdict("in_sync", "ok", "text", wording={"heard": heard, "extra": 0.05, "words": 200})
+
+
+def run_match(tmp_path, cues, speech, verdict=None, **kw):
+    video, sub = tmp_path / "v.mkv", tmp_path / "v.en.srt"
+    sub.write_text(tidy.render(cues))
+
+    async def no_tracks(path):
+        return []
+    args = dict(audio=AUDIO, speech=speech, second_model="small", third_model="large", tracks=no_tracks)
+    args.update(kw)
+    return asyncio.run(wording.match(video, sub, verdict or verdict_of(cues), **args))
+
+
+def test_inserts_need_two_models_and_a_reword_needs_the_third(tmp_path):
+    lines, cues, p, third = scene()
+    speech = Voices(p, p, third)
+    out = run_match(tmp_path, cues, speech)
+    assert out.state == "matched"
+    assert (out.record["added"], out.record["reworded"], out.record["not_confirmed"]) == (2, 1, 0)
+    assert "mended" in out.srt and "really old" in " ".join(out.srt.split())
+    assert speech.models == [None, "small"] and out.record["heard_after"] > out.record["heard_before"]
+    assert len(speech.clips) == 1 and speech.clips[0][1] <= wording.CLIP_MAX  # only a clip around the spot, never the whole track
+
+
+def test_a_third_model_that_sides_with_the_subtitle_leaves_the_spot_alone(tmp_path):
+    lines, cues, p, third = scene("subtitle")
+    out = run_match(tmp_path, cues, Voices(p, p, third))
+    assert out.state == "matched" and (out.record["added"], out.record["reworded"], out.record["not_confirmed"]) == (2, 0, 1)
+    assert "mended" not in out.srt
+
+
+def test_without_a_third_model_only_inserts_are_made(tmp_path):
+    lines, cues, p, third = scene()
+    speech = Voices(p, p, third)
+    out = run_match(tmp_path, cues, speech, third_model="")
+    assert out.state == "matched" and out.record["added"] == 2 and out.record["reworded"] == 0 and speech.clips == []
+
+
+def test_a_third_model_that_will_not_start_finishes_the_inserts_and_waits_with_the_rewordings(tmp_path):
+    lines, cues, p, third = scene()
+    out = run_match(tmp_path, cues, Voices(p, p, third, third_error=EngineError("busy")))
+    assert out.state == "partial" and out.record["added"] == 2 and "mended" not in out.srt
+    assert out.record["candidates"] == 1
+    # the later run starts from the half-merged file: the inserts are already in, the third model now answers
+    merged = tidy.parse_file(out.srt.encode(), "srt")
+    later = run_match(tmp_path, merged, Voices(p, p, third), verdict=verdict_of(merged, 0.93))
+    assert later.state == "matched" and later.record["added"] == 0 and later.record["reworded"] == 1 and "mended" in later.srt
+
+
+def test_a_subtitle_at_the_bar_is_left_alone_and_a_different_script_is_not_merged(tmp_path):
+    lines, cues, p, third = scene()
+    assert run_match(tmp_path, cues, Voices(p, p, third), verdict=verdict_of(cues, 0.98)).state == "ok"
+    low = run_match(tmp_path, cues, Voices(p, p, third), verdict=verdict_of(cues, 0.6))
+    assert low.state == "edited" and low.srt is None
+
+
+def test_a_second_model_that_is_unavailable_leaves_the_subtitle_edited_and_to_be_retried(tmp_path):
+    lines, cues, p, third = scene()
+
+    class Down(Voices):
+        async def track_models(self, *args):
+            raise EngineError("engine unavailable")
+    out = run_match(tmp_path, cues, Down(p, p, third))
+    assert out.state == "edited" and out.srt is None and out.record["retry"] is True
+
+
+def test_the_score_counts_only_what_lies_between_the_first_and_last_matched_line_of_a_clip():
+    lines = script()
+    cues = [wording and tidy.Cue(round(s * 1000), round((s + 2) * 1000), t, False) for s, t in lines]
+    words = []
+    for s, t in lines[10:14]:
+        words += said(s, t)
+    # the clip runs past the subtitle's last line into speech the subtitle does not cover (credits, a cut): not counted
+    words += said(lines[14][0] + 100, "completely unrelated chatter after the subtitle ended here")
+    clip = Clip(lines[10][0] - 1, 30.0, words)
+    hit, heard, written, off = measure.clip_wording(clip, _speech_lines(cues), measure.Config(), 0.5)
+    spoken = sum(len(t.split()) for _, t in lines[10:14])
+    assert hit == heard == spoken  # the chatter beyond the last matched line is not counted as missed
+
+
+def _speech_lines(cues):
+    return wording._speech_cues(cues)
