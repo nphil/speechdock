@@ -2,7 +2,7 @@
 
 ## 0.9.1 — 2026-12-12
 
-- **Audio pruning handles MP4 files.** An MP4, M4V or MOV download with audio in unwanted languages now loses those tracks the same safe way a Matroska file does (stream copy with ffmpeg, checked before it replaces the original). A file with nothing to remove is left alone whatever its container, so MP4 downloads no longer raise "Only Matroska (.mkv) files are pruned" alerts. Other containers that do need tracks removed are still refused, with a clearer message.
+- **Audio pruning handles MP4 files.** An MP4 or M4V download with audio in unwanted languages now loses those tracks the same safe way a Matroska file does (stream copy with ffmpeg, checked before it replaces the original). A file with nothing to remove is left alone whatever its container, so MP4 downloads no longer raise "Only Matroska (.mkv) files are pruned" alerts. Other containers that do need tracks removed are still refused, with a clearer message.
 
 ## 0.9.0 — 2026-12-12
 

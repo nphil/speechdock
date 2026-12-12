@@ -192,7 +192,7 @@ curl -X PATCH -H 'Content-Type: application/json' -d '{"note":"Rejected: no Japa
 
 ## Audio pruning
 
-`POST /api/prune` removes the audio tracks whose language is not wanted from a Matroska or MP4/M4V/MOV file, by stream copy (no re-encoding: mkvmerge for Matroska, ffmpeg for MP4); a file with nothing to remove is reported unchanged whatever its container, and waits for the report. The caller names what to keep; SpeechDock decides nothing. It is the second half of an import gate: once a download is accepted, its extra dubs are dropped before the media manager imports it (usenet, where the download is not seeded) or on the library copy afterwards (torrents, whose download must stay untouched for seeding; the hardlink breaks and the two copies diverge).
+`POST /api/prune` removes the audio tracks whose language is not wanted from a Matroska or MP4/M4V file, by stream copy (no re-encoding: mkvmerge for Matroska, ffmpeg for MP4); a file with nothing to remove is reported unchanged whatever its container, and waits for the report. The caller names what to keep; SpeechDock decides nothing. It is the second half of an import gate: once a download is accepted, its extra dubs are dropped before the media manager imports it (usenet, where the download is not seeded) or on the library copy afterwards (torrents, whose download must stay untouched for seeding; the hardlink breaks and the two copies diverge).
 
 ```sh
 curl -X POST -H 'Content-Type: application/json' \

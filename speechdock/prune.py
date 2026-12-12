@@ -1,7 +1,7 @@
 """Audio pruning: keep only the wanted audio languages of a video, by stream copy.
 
 A caller names the languages to keep; every other tagged audio track is removed without re-encoding (mkvmerge for
-Matroska, ffmpeg for MP4/M4V/MOV), the result is checked against the original (stream counts, duration, chapters,
+Matroska, ffmpeg for MP4/M4V), the result is checked against the original (stream counts, duration, chapters,
 codecs, tags, default flag, a decode check of the head and tail) and only then renamed over the original. Untagged
 tracks are kept. A file with nothing to remove is left alone whatever its container. Nothing here decides what to
 keep; that is the caller's policy.
@@ -32,7 +32,7 @@ for pair in ("fre fra", "ger deu", "chi zho", "cze ces", "dut nld", "per fas", "
     _SAME[a] = _SAME[b] = a
 
 # Containers the rewrite supports: Matroska through mkvmerge, the MP4 family through ffmpeg (the muxer it writes).
-MP4_MUXERS = {".mp4": "mp4", ".m4v": "mp4", ".mov": "mov"}
+MP4_MUXERS = {".mp4": "mp4", ".m4v": "mp4"}  # the image's FFmpeg ships the mp4 muxer only (Dockerfile)
 
 
 class PruneError(ValueError):
