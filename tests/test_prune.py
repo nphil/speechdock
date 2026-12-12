@@ -110,10 +110,30 @@ async def test_dry_run_and_refusals_leave_the_file_alone(tmp_path, monkeypatch):
     with pytest.raises(PruneError, match="not allowed"):
         await async_run({"request": {"path": str(outside), "keep": ["en"]}})
 
-    mp4 = tmp_path / "allowed" / "show.mp4"
-    mp4.write_bytes(b"x")
-    with pytest.raises(PruneError, match="Matroska"):
-        await async_run({"request": {"path": str(mp4), "keep": ["en"]}})
+    ts = tmp_path / "allowed" / "show.ts"
+    make_mkv(ts, [("por", None, 1), ("eng", None, 0)])
+    with pytest.raises(PruneError, match="Only Matroska and MP4"):
+        await async_run({"request": {"path": str(ts), "keep": ["en"]}})
+
+
+@pytest.mark.skipif(not TOOLS, reason="ffmpeg, ffprobe and mkvmerge are needed")
+async def test_an_mp4_loses_the_other_language_and_one_with_nothing_to_remove_is_left_alone(tmp_path, monkeypatch):
+    monkeypatch.setenv("SPDOCK_PRUNE_ROOTS", json.dumps([str(tmp_path)]))
+    video = tmp_path / "movie.mp4"
+    make_mkv(video, [("por", None, 1), ("eng", None, 0), ("jpn", None, 0)])
+    before = video.stat().st_size
+
+    report = await async_run({"request": {"path": str(video), "keep": ["en", "ja"]}})
+    assert report["outcome"] == "pruned" and [t["tag"] for t in report["removed"]] == ["por"]
+    assert report["bytes_after"] < before and report["default_set"] == 2  # English (keep[0]) becomes the default
+    assert probe(video) == [("video", "und", 1), ("audio", "eng", 1), ("audio", "jpn", 0)]
+    assert not list(tmp_path.glob(".*prune*"))
+
+    single = tmp_path / "episode.mp4"
+    make_mkv(single, [("eng", None, 1)])
+    size = single.stat().st_size
+    again = await async_run({"request": {"path": str(single), "keep": ["en"]}})
+    assert again["outcome"] == "unchanged" and again["removed"] == [] and single.stat().st_size == size
 
 
 @pytest.mark.skipif(not TOOLS, reason="ffmpeg, ffprobe and mkvmerge are needed")

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.1 — 2026-12-12
+
+- **Audio pruning handles MP4 files.** An MP4, M4V or MOV download with audio in unwanted languages now loses those tracks the same safe way a Matroska file does (stream copy with ffmpeg, checked before it replaces the original). A file with nothing to remove is left alone whatever its container, so MP4 downloads no longer raise "Only Matroska (.mkv) files are pruned" alerts. Other containers that do need tracks removed are still refused, with a clearer message.
+
 ## 0.9.0 — 2026-12-12
 
 - **Text to speech (English).** SpeechDock can now read English text aloud. The first speech model is Breeze TTS 2. It appears in Models with its licence and honest size, graphics-memory and speed facts. You must read and accept the licence before it installs. Installing sets up the speech software and downloads the checked model files (about 15 GB on disk; about 22 GB free is needed while it installs). Registering adds it to llama-swap like any other model; it only loads when a speech job needs it. Text in another script (for example Chinese) is refused with a clear message instead of being spoken badly.
