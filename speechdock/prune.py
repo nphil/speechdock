@@ -1,9 +1,10 @@
-"""Audio pruning: keep only the wanted audio languages of a Matroska file, by stream copy.
+"""Audio pruning: keep only the wanted audio languages of a video, by stream copy.
 
-A caller names the languages to keep; every other tagged audio track is removed with mkvmerge
-(no re-encoding), the result is checked against the original (stream counts, duration, chapters,
-codecs, tags, default flag, a decode check of the head and tail) and only then renamed over the
-original. Untagged tracks are kept. Nothing here decides what to keep; that is the caller's policy.
+A caller names the languages to keep; every other tagged audio track is removed without re-encoding (mkvmerge for
+Matroska, ffmpeg for MP4/M4V/MOV), the result is checked against the original (stream counts, duration, chapters,
+codecs, tags, default flag, a decode check of the head and tail) and only then renamed over the original. Untagged
+tracks are kept. A file with nothing to remove is left alone whatever its container. Nothing here decides what to
+keep; that is the caller's policy.
 """
 from __future__ import annotations
 
@@ -29,6 +30,9 @@ for pair in ("fre fra", "ger deu", "chi zho", "cze ces", "dut nld", "per fas", "
              "baq eus", "bur mya", "geo kat", "ice isl", "mac mkd", "may msa", "mao mri", "alb sqi", "tib bod", "wel cym"):
     a, b = pair.split()
     _SAME[a] = _SAME[b] = a
+
+# Containers the rewrite supports: Matroska through mkvmerge, the MP4 family through ffmpeg (the muxer it writes).
+MP4_MUXERS = {".mp4": "mp4", ".m4v": "mp4", ".mov": "mov"}
 
 
 class PruneError(ValueError):
@@ -134,8 +138,7 @@ async def run_prune(*, job: dict, progress) -> dict:
     path = Path(request["path"])
     keep = parse_keep(request["keep"])
     check_writable_root(path)
-    if path.suffix.lower() != ".mkv":
-        raise PruneError("Only Matroska (.mkv) files are pruned")
+    suffix = path.suffix.lower()
     started = time.monotonic()
     original, original_warnings = await probe_full(path)
     streams = original.get("streams", [])
@@ -144,7 +147,9 @@ async def run_prune(*, job: dict, progress) -> dict:
               "bytes_before": path.stat().st_size, "outcome": "unchanged"}
     await progress(0.1, None)
     if not remove:
-        return {"result_json": report}
+        return {"result_json": report}  # nothing to remove: no rewrite, so the container does not matter
+    if suffix != ".mkv" and suffix not in MP4_MUXERS:
+        raise PruneError(f"Only Matroska and MP4 files can be rewritten; this {suffix or 'file'} keeps its other-language audio")
     if not any(language_code(media.tag(s, "language")) in keep for s in kept):
         raise PruneError("No audio track in a kept language would remain; the file was left untouched")
     stat = path.stat()
@@ -157,18 +162,33 @@ async def run_prune(*, job: dict, progress) -> dict:
     temp = path.with_name(f".{path.stem}.prune{path.suffix}")
     temp.unlink(missing_ok=True)
     try:
-        command = ["mkvmerge", "-o", str(temp), "--audio-tracks", "!" + ",".join(str(s["index"]) for s in remove)]
         default_fix = None
+        preferred = None
         if any((s.get("disposition") or {}).get("default") for s in remove) and not any((s.get("disposition") or {}).get("default") for s in kept):
             preferred = next((s for code in keep for s in kept if language_code(media.tag(s, "language")) == code), kept[0])
-            command += ["--default-track-flag", f"{preferred['index']}:1"]
             default_fix = preferred["index"]
-        command.append(str(path))
+        if suffix == ".mkv":
+            command = ["mkvmerge", "-o", str(temp), "--audio-tracks", "!" + ",".join(str(s["index"]) for s in remove)]
+            if preferred is not None:
+                command += ["--default-track-flag", f"{preferred['index']}:1"]
+            command.append(str(path))
+            tool = "mkvmerge"
+        else:
+            command = ["ffmpeg", "-nostdin", "-v", "error", "-i", str(path), "-map", "0"]
+            for s in remove:
+                command += ["-map", f"-0:{s['index']}"]
+            command += ["-c", "copy", "-map_metadata", "0", "-map_chapters", "0"]
+            if preferred is not None:  # output audio positions follow the kept tracks' order
+                for n, s in enumerate(kept):
+                    command += [f"-disposition:a:{n}", "default" if s is preferred else "0"]
+            command += ["-movflags", "+faststart", "-f", MP4_MUXERS[suffix], str(temp)]
+            tool = "ffmpeg"
         code, out, err = await _run(command, 7200)
         await progress(0.6, None)
-        if code >= 2 or not temp.is_file():
-            raise PruneError(tool_failure("mkvmerge could not rewrite the file", "mkvmerge", code, out + err))
-        warnings = [line for line in out.decode(errors="replace").splitlines() if line.startswith("Warning")] if code == 1 else []
+        failed = code >= 2 if tool == "mkvmerge" else code != 0  # mkvmerge exits 1 for warnings only
+        if failed or not temp.is_file():
+            raise PruneError(tool_failure(f"{tool} could not rewrite the file", tool, code, out + err))
+        warnings = [line for line in out.decode(errors="replace").splitlines() if line.startswith("Warning")] if tool == "mkvmerge" and code == 1 else []
 
         new, new_warnings = await probe_full(temp)
         if new_warnings and not original_warnings:
