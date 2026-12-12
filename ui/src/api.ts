@@ -1,4 +1,4 @@
-export type Task = 'transcribe' | 'translate' | 'detect' | 'captions' | 'inspect' | 'prune' | 'tidy' | 'sync';
+export type Task = 'transcribe' | 'translate' | 'detect' | 'captions' | 'inspect' | 'prune' | 'tidy' | 'sync' | 'speech' | 'voice';
 export type JobStatus = 'queued' | 'running' | 'cancelling' | 'completed' | 'failed' | 'cancelled';
 export type CaptionOutcome = 'written' | 'matched_existing' | 'already_generated' | 'no_english_audio' | 'no_speech';
 export interface CaptionCandidate { source: 'embedded' | 'sidecar'; label: string; stream?: number; title?: string; file?: string; codec?: string; cues: number; agreement: number; precision: number; recall: number }
@@ -22,10 +22,19 @@ export interface InspectedAudio extends InspectedStream {
 export interface Inspection { path: string; duration: number | null; detect: string | string[]; video: InspectedStream[]; audio: InspectedAudio[]; subtitles: InspectedStream[] }
 export interface PrunedTrack { index: number; codec: string | null; channels: number | null; tag: string; language: string; name: string | null; title: string | null; default: boolean }
 export interface Pruning { path: string; keep: string[]; outcome: 'unchanged' | 'dry_run' | 'pruned'; removed: PrunedTrack[]; kept: PrunedTrack[]; bytes_before: number; bytes_after?: number; seconds?: number; default_set?: number | null; warnings?: string[] }
+export interface SpeechClip { id: string; text: string; status: 'pending' | 'running' | 'done' | 'failed'; attempts: number; wer: number | null; transcript: string | null; flagged: boolean; duration_s: number | null }
+export interface SpeechInfo { voice: string | null; name?: string | null; model?: string | null; format?: 'm4a' | 'wav' | null; interactive?: boolean; segments_total?: number; segments_done?: number; flagged?: number; audio_seconds?: number; segments?: SpeechClip[] }
+export interface Clip { phase: 'waiting' | 'working' | 'done' | 'failed' | 'cancelled'; jobId: string; detail: string; error: string; progress: number | null; url: string; flagged: boolean; heard: string; seconds: number | null }
+export interface Voice { id: string; name: string; model: string; description: string; ready: boolean }
+export interface License { id: string; name: string; url: string; sha256: string; summary: string[]; text?: string; accepted: boolean }
+const taskNames: Record<Task, string> = { transcribe: 'Transcribe', translate: 'Translate to English', detect: 'Detect language', captions: 'Dub captions', inspect: 'Audio inspection', prune: 'Audio pruning', tidy: 'Subtitle tidy-up', sync: 'Subtitle sync check', speech: 'Speech', voice: 'Voice design' };
+export const taskLabel = (task: Task) => taskNames[task] ?? 'Transcribe';
 export interface Job {
   id: string; source: string; filename: string; task: Task; language: string; model: string; status: JobStatus;
   created_at: string; started_at: string | null; finished_at: string | null; progress: number | null; duration_seconds: number | null;
-  error: string | null; result_available: boolean; result_text?: string | null;
+  error: string | null; status_detail?: string | null; result_available: boolean; result_text?: string | null;
+  speech?: SpeechInfo;
+  result_json?: { notes?: string[]; segments?: { id: string; duration_s: number; attempts: number; wer: number | null; transcript: string | null; flagged: boolean }[] } | null;
   detection?: { language_code: string; detected_language: string } | null;
   captions?: CaptionInfo;
   note?: string | null;
@@ -34,7 +43,7 @@ export interface Job {
   tidy?: Tidy | null;
   sync?: SyncReport | null;
 }
-export interface Settings { engine_url: string; transcription_model: string; translation_model: string; detection_model: string; inference_timeout_seconds: number; connect_timeout_seconds: number; max_upload_mb: number; retention_days: number; default_language: string; auto_captions: boolean; auto_tidy: boolean; subtitle_sync: 'off' | 'report' | 'fix'; subtitle_wording: 'off' | 'report' | 'fix'; wording_bar: number; wording_second_model: string;  sync_window_start: string; sync_window_end: string; sync_bazarr_daily_cap: number; quarantine_retention_days: number }
+export interface Settings { engine_url: string; transcription_model: string; translation_model: string; detection_model: string; inference_timeout_seconds: number; connect_timeout_seconds: number; max_upload_mb: number; retention_days: number; default_language: string; auto_captions: boolean; auto_tidy: boolean; subtitle_sync: 'off' | 'report' | 'fix'; subtitle_wording: 'off' | 'report' | 'fix'; wording_bar: number; wording_second_model: string;  sync_window_start: string; sync_window_end: string; sync_bazarr_daily_cap: number; quarantine_retention_days: number; speech_max_tries: number; speech_wer_threshold: number; speech_default_voice: string; speech_default_format: 'm4a' | 'wav' }
 export interface Tidy { video?: string; anime?: boolean; written: string[]; renamed: [string, string][]; quarantined: string[]; pending: string[]; errors: string[]; notes?: string[]; plex_refreshed?: boolean }
 export type SyncStatus = 'in_sync' | 'fixed' | 'replaced' | 'generated' | 'out_of_sync' | 'attention' | 'review' | 'undone' | 'pending';
 export interface SyncSpot { t: number; status: string; mode: string | null; offset: number | null; note: string }
@@ -53,8 +62,10 @@ export interface SyncOverview {
   ranking: { at: string; titles: number } | null; bazarr_downloads_today: number; bazarr_daily_cap: number; plex: boolean; notifications: boolean;
 }
 export interface SyncQueued { queued: { path: string; job_id: string }[]; already_queued: { path: string; job_id: string }[]; rejected: { path: string; error: string }[] }
-export interface Download { id: string; status: string; received_bytes: number; total_bytes: number | null; progress: number | null; error: string | null }
-export interface Model { id: string; name: string; description: string; model_id: string; filename: string | null; size_bytes: number | null; sha256: string | null; multilingual: boolean; translation_capable: boolean; quality: string | null; speed: string | null; installed: boolean; verified: boolean; registered: boolean; read_only: boolean; download: Download | null; can_register: boolean; warning: string; runtime: string | null; architecture: string | null; format: string | null; source: string; source_host: string | null; source_filename: string | null; language_detection_capable: boolean; requires_language: boolean; checksum_status: string; runtime_ready: boolean; runtime_error: string | null }
+export interface Download { id: string; status: string; received_bytes: number; total_bytes: number | null; progress: number | null; error: string | null; phase?: 'runtime' | 'weights' | 'verifying' | null; step?: string | null }
+export interface Model { id: string; name: string; description: string; model_id: string; filename: string | null; size_bytes: number | null; sha256: string | null; multilingual: boolean; translation_capable: boolean; quality: string | null; speed: string | null; installed: boolean; partial?: boolean; verified: boolean; registered: boolean; engine_reachable?: boolean; read_only: boolean; download: Download | null; can_register: boolean; warning: string; runtime: string | null; architecture: string | null; format: string | null; source: string; source_host: string | null; source_filename: string | null; language_detection_capable: boolean; requires_language: boolean; checksum_status: string; runtime_ready: boolean; runtime_error: string | null;
+  kind?: 'stt' | 'tts'; license?: License; facts?: { gpu_memory: string; speed: string; load: string; limits: string };
+  install_bytes?: number; temporary_bytes?: number; weights_bytes?: number; free_mib?: number; ttl_seconds?: number; keep_loaded?: boolean; can_keep_loaded?: boolean }
 export interface ImportRequest { name: string; source: 'upload' | 'url'; url?: string; expected_sha256?: string; expected_size_bytes?: number; source_filename?: string }
 export interface EngineProbe { reachable: boolean; models: string[]; error: string | null }
 export interface Overview { version: string; engine: EngineProbe & { url: string }; queue: { waiting: number; running: number }; counts: { completed: number; failed: number }; storage: { free_bytes: number }; warnings: string[] }
@@ -94,10 +105,12 @@ export const api = {
     xhr.onabort = () => { finish(); reject(new DOMException('Upload cancelled', 'AbortError')); };
     xhr.send(file);
   }),
-  downloadModel: (id: string) => request<Download>(modelPath(id) + '/download', {method:'POST'}),
+  downloadModel: (id: string, acceptLicense?: boolean) => request<Download>(modelPath(id) + '/download', acceptLicense === undefined ? {method:'POST'} : json('POST', {accept_license: acceptLicense})),
+  modelLicense: (id: string) => request<License>(modelPath(id) + '/license'),
   cancelDownload: (id: string) => request<Download>(modelPath(id) + '/cancel-download', {method:'POST'}),
   registerModel: (id: string) => request<unknown>(modelPath(id) + '/register', json('POST', {confirm_reload:true})),
   unregisterModel: (id: string) => request<unknown>(modelPath(id) + '/registration?confirm_reload=true', {method:'DELETE'}),
+  discardPartial: (id: string) => request<unknown>(modelPath(id) + '/partial?confirm=true', {method:'DELETE'}),
   deleteModel: (id: string) => request<unknown>(modelPath(id) + '/files?confirm=true', {method:'DELETE'}),
   jobs: (limit=50, offset=0, status?: string) => { const q = new URLSearchParams({limit:String(limit), offset:String(offset)}); if(status) q.set('status', status); return request<{items: Job[]; total: number}>('/api/jobs?' + q); },
   job: (id: string) => request<Job>(jobPath(id)),
@@ -112,5 +125,13 @@ export const api = {
   syncUndo: (subtitle: string) => request<{ undone: number }>('/api/subtitles/sync/undo', json('POST', { subtitle })),
   syncMostWatched: () => request<{ titles: { title: string; plays: number; queued: number }[]; queued: number }>('/api/subtitles/sync/most-watched', json('POST', {})),
   syncScan: () => request<{ videos: number; subtitles: number; pending: number; removed: number }>('/api/subtitles/sync/scan', { method: 'POST' }),
+  voices: () => request<Voice[]>('/api/voices'),
+  designVoice: (data: { name: string; description: string }) => request<Job>('/api/voices', json('POST', data)),
+  importVoice: (form: FormData) => request<Voice>('/api/voices', {method:'POST', body: form}),
+  deleteVoice: (id: string) => request<{deleted: boolean}>('/api/voices/' + encodeURIComponent(id), {method:'DELETE'}),
+  auditionVoice: (id: string, text: string) => request<Job>('/api/voices/' + encodeURIComponent(id) + '/audition', json('POST', {text})),
+  speak: (voice: string, text: string) => request<Job>('/api/speech', json('POST', {voice, format: 'm4a', source: 'SpeechDock web', segments: [{id: 'say', text}]})),
+  audioUrl: (id: string, segment: string) => jobPath(id) + '/audio/' + encodeURIComponent(segment),
+  voiceSampleUrl: (id: string) => '/api/voices/' + encodeURIComponent(id) + '/anchor',
   submitJob: (file: File, task: Task, language: string, model?: string) => { const form = new FormData(); form.set('file', file); form.set('task', task); form.set('language', language); if(model) form.set('model', model); return request<Job>('/api/jobs', {method:'POST',body:form}); }
 };

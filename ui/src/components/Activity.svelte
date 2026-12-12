@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { api, type CaptionOutcome, type Job } from '../api';
+  import { api, taskLabel, type CaptionOutcome, type Job } from '../api';
   import JobDetail from './JobDetail.svelte';
 
   export let onChanged: (() => void) | undefined = undefined;
@@ -69,7 +69,7 @@
       {:else}
         <div class="rows">{#each items as job (job.id)}
           <button type="button" class="row" class:selected={selected === job.id} aria-pressed={selected === job.id} onclick={() => selected = job.id}>
-            <span class="row-main"><strong>{job.filename}</strong><span>{job.task === 'captions' ? 'Dub captions' : job.task === 'inspect' ? 'Audio inspection' : job.task === 'prune' ? 'Audio pruning' : job.task === 'tidy' ? 'Subtitle tidy-up' : job.task === 'sync' ? 'Subtitle sync check' : job.task === 'translate' ? 'Translate to English' : job.task === 'detect' ? 'Detect language' : 'Transcribe'} · {date(job.created_at)}{#if job.captions?.outcome} · {outcomes[job.captions.outcome]}{/if}{#if job.task === 'prune' && job.prune?.outcome} · {job.prune.outcome === 'pruned' ? 'tracks removed' : job.prune.outcome === 'dry_run' ? 'dry run' : 'nothing to remove'}{/if}{#if job.task === 'tidy' && job.tidy} · {job.tidy.written.length + job.tidy.renamed.length + job.tidy.quarantined.length ? 'tidied' : 'already tidy'}{/if}{#if (job.task === 'inspect' || job.task === 'prune') && job.note} · {job.note}{/if}</span></span>
+            <span class="row-main"><strong>{job.filename}</strong><span>{taskLabel(job.task)} · {date(job.created_at)}{#if job.captions?.outcome} · {outcomes[job.captions.outcome]}{/if}{#if job.task === 'prune' && job.prune?.outcome} · {job.prune.outcome === 'pruned' ? 'tracks removed' : job.prune.outcome === 'dry_run' ? 'dry run' : 'nothing to remove'}{/if}{#if job.task === 'tidy' && job.tidy} · {job.tidy.written.length + job.tidy.renamed.length + job.tidy.quarantined.length ? 'tidied' : 'already tidy'}{/if}{#if (job.task === 'inspect' || job.task === 'prune') && job.note} · {job.note}{/if}{#if job.task === 'speech' && job.speech} · {job.speech.segments_done ?? 0} of {job.speech.segments_total ?? 0} clips{#if job.speech.flagged} · {job.speech.flagged} need a look{/if}{/if}{#if job.status_detail && ['queued', 'running'].includes(job.status)} · {job.status_detail}{/if}</span></span>
             <span class="status" class:complete={job.status === 'completed'} class:failed={job.status === 'failed'}>{job.status}{#if job.status === 'running' && job.progress != null} · {Math.round(job.progress * 100)}%{/if}</span>
           </button>
         {/each}</div>

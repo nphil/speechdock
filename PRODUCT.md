@@ -1,7 +1,7 @@
 # SpeechDock
 
 ## Product
-SpeechDock is Nitin’s local speech-and-subtitle workspace: one small Unraid container that turns files into timed subtitles, exposes the Whisper ASR endpoints Bazarr expects, and manages supported speech models in his existing llama-swap service. It does not run a second speech inference engine.
+SpeechDock is Nitin’s local speech-and-subtitle workspace: one small Unraid container that turns files into timed subtitles, exposes the Whisper ASR endpoints Bazarr expects, and manages supported speech models in his existing llama-swap service. It also turns text into speech: the speech model (Breeze TTS 2) runs in the same llama-swap service, started on demand from a runtime SpeechDock installs and owns; SpeechDock itself still does no model inference in its own process.
 
 ## Users and workflows
 Nitin uses Bazarr to find subtitles and wants local AI generation as a backup. He also wants to upload recordings independently of Bazarr, see recent work and errors, download/select speech models, and change relevant application settings without editing files.
@@ -20,7 +20,8 @@ Implementation approach delegated by Nitin after an explicit choice between a li
 - Explicitly request valid timestamps. Transcription keeps the spoken language; translation produces English and must use a translation-capable full Whisper model, not Turbo.
 - Curate official Whisper artifacts with pinned sizes and checksums. Manage only app-owned files and registered model entries. Existing shared models remain protected.
 - Registration can reload llama-swap and interrupt active models; disclose that before registration. Do not silently rewrite unrelated model/group definitions.
-- Bounded upload/storage limits, a serial speech job queue, download progress, recoverable errors, persistent history, result downloads, and explicit destructive confirmations.
+- Text to speech (English only): a licence step before install, voices described in words (imported recordings need confirmed permission and are plain WAV/FLAC; never copy a real person), clips checked by listening back, retried and flagged rather than silently accepted, batch narration is the lowest queue tier and yields to other work, the speech model never evicts models SpeechDock does not own, and SpeechDock never adopts, overwrites or deletes an install folder it did not create and record itself.
+- Bounded upload/storage limits, a serial speech job queue, download progress, recoverable errors, persistent history, result downloads, and explicit destructive confirmations (including Delete files and Discard partial install for speech models).
 - No Docker socket, GPU runtime, per-container Tailscale, public hostname exposure, or unrestricted arbitrary-model downloads.
 - Scrypted’s GPU priority and existing llama-swap workload must remain respected.
 

@@ -25,19 +25,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends gcc make libc6-
     && mkdir /tmp/ffmpeg-src && tar -xJf /tmp/ffmpeg.tar.xz -C /tmp/ffmpeg-src --strip-components=1
 WORKDIR /tmp/ffmpeg-src
 # LGPL only, no auto-detected external libraries (only the zlib/bzip2/xz libraries the runtime image already ships), all
-# decoders/demuxers/parsers/filters, and only the encoders and muxers SpeechDock uses (raw PCM, WAV, SRT, ASS, WebVTT, null)
-# plus the lavfi test-signal input. configure silently ignores misspelled component names: check `ffmpeg -muxers` after edits.
+# decoders/demuxers/parsers/filters, and only the encoders and muxers SpeechDock uses (raw PCM, WAV, SRT, ASS, WebVTT, null,
+# and the native AAC encoder with the MP4/iPod muxers for speech clips) plus the lavfi test-signal input.
+# configure silently ignores misspelled component names: check `ffmpeg -encoders` and `ffmpeg -muxers` after edits.
 # Hardened like Debian's build; shared libraries (rpath /opt/ffmpeg/lib) so ffmpeg and ffprobe share one copy of the codecs.
 RUN ./configure --prefix=/opt/ffmpeg --toolchain=hardened --enable-shared --disable-static --enable-rpath \
         --disable-autodetect --enable-zlib --enable-bzlib --enable-lzma \
         --disable-ffplay --disable-doc --disable-debug \
-        --disable-encoders --enable-encoder=pcm_s16le,pcm_f32le,srt,subrip,ass,ssa,webvtt,wrapped_avframe \
-        --disable-muxers --enable-muxer=pcm_s16le,pcm_f32le,wav,srt,ass,webvtt,null \
+        --disable-encoders --enable-encoder=pcm_s16le,pcm_f32le,aac,srt,subrip,ass,ssa,webvtt,wrapped_avframe \
+        --disable-muxers --enable-muxer=pcm_s16le,pcm_f32le,wav,ipod,mp4,srt,ass,webvtt,null \
         --disable-indevs --enable-indev=lavfi --disable-outdevs \
     && make -j"$(nproc)" install-progs
 
 FROM python:3.12-slim-bookworm AS runtime
-ARG VERSION=0.3.2
+ARG VERSION=0.9.0
 ARG REVISION=unknown
 ARG CREATED=unknown
 LABEL org.opencontainers.image.title="SpeechDock" \
@@ -67,10 +68,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && ln -s /llama-config /etc/llama-swap/config \
     && chown 1000:1000 /data /models-owned /llama-config
 WORKDIR /app
+# uv stays in the image: installing a speech model builds its pinned runtime (Python and packages from hash-checked
+# lists) into the owned model folder with it.
 COPY --from=uv /uv /usr/local/bin/uv
 COPY pyproject.toml uv.lock ./
 COPY speechdock/ ./speechdock/
-RUN uv sync --locked --no-dev --no-editable && rm /usr/local/bin/uv
+RUN uv sync --locked --no-dev --no-editable
 COPY runtime/prepare_alignment.py runtime/alignment-LICENSE.txt /tmp/alignment-build/
 RUN python /tmp/alignment-build/prepare_alignment.py "$SPDOCK_ALIGNMENT_MODEL_DIR" \
     && rm -rf /tmp/alignment-build

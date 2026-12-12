@@ -21,7 +21,7 @@ from .watch import Library, sources
 
 log = logging.getLogger("speechdock.tidy")
 TASK_NAMES = {"captions": "Dub caption", "inspect": "Audio inspection", "prune": "Audio pruning", "tidy": "Subtitle tidy-up",
-              "sync": "Subtitle sync check", "transcribe": "Transcription", "translate": "Translation", "detect": "Language detection"}
+              "sync": "Subtitle sync check", "speech": "Speech", "voice": "Voice design", "transcribe": "Transcription", "translate": "Translation", "detect": "Language detection"}
 
 
 class TidyBody(BaseModel):

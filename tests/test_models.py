@@ -433,3 +433,31 @@ async def test_keep_loaded_rejects_external_definition(manager, monkeypatch, tmp
     config.write_text(config.read_text().replace("ttl: 0", "ttl: 12"))
     with pytest.raises(ModelError, match="changed externally"):
         await instance.register("tiny", True, False)
+
+
+@pytest.mark.parametrize("style", ["written_by_previous_release", "hand_styled_with_folded_blocks"])
+async def test_speech_to_text_models_register_and_unregister_in_files_other_writers_laid_out(manager, tmp_path, style):
+    """Registering must work whatever wrapping, folded blocks and comments the file has, and leave every other byte alone."""
+    from tests.test_llama_yaml import LONG_CMD, OWNER_FILE, lines_kept, written_by_082
+    instance, _, config, _, _ = manager
+    validator = tmp_path / "validator-ok"
+    validator.write_text("#!/bin/sh\nexit 0\n")
+    validator.chmod(0o755)
+    instance.validator = validator
+    instance.runtimes = {"whisper.cpp": {"available": True}}
+    if style == "written_by_previous_release":
+        original = written_by_082({"other": {"name": "Other", "cmd": LONG_CMD, "ttl": 180}, "second": {"name": "Second", "cmd": LONG_CMD + " --x", "ttl": 180}},
+                                  {"daily": {"swap": True, "members": ["other"]}})
+        assert any("--convert" in line and not line.lstrip().startswith("cmd:") for line in original.splitlines())
+    else:
+        original = OWNER_FILE
+    config.write_text(original)
+    await instance.install("tiny")
+    assert (await wait_for_download(instance))["status"] in {"completed", "complete"}
+    await instance.register("tiny", confirm_reload=True)
+    registered = config.read_text()
+    assert lines_kept(original, registered) and "speechdock-tiny" in registered
+    parsed = YAML().load(registered)
+    assert parsed["groups"]["speechdock"]["members"] == ["speechdock-tiny"]
+    await instance.unregister("tiny", confirm_reload=True)
+    assert config.read_text() == original

@@ -1,9 +1,11 @@
 """Owned model downloads and conservative llama-swap configuration changes."""
 
 import asyncio
+import copy
 import hashlib
 import io
 import json
+import logging
 import os
 import re
 import shlex
@@ -16,10 +18,12 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
-from ruamel.yaml import YAML
 
+from . import llama_yaml
 from .catalog import CATALOG
 from .runtimes import model_command, provision_runtimes
+from .tts_catalog import TTS_CATALOG
+from .tts_models import TtsModels, is_tts
 
 
 class ModelError(Exception):
@@ -91,7 +95,7 @@ def _atomic(path, data, mode=0o600, owner=None):
             pass
 
 
-class ModelManager:
+class ModelManager(TtsModels):
     def __init__(self, data_dir: Path, settings_provider):
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -119,6 +123,7 @@ class ModelManager:
             raise ModelError(503, "Model ownership state is unreadable; refusing unsafe changes")
         self.runtimes = provision_runtimes(self.models_dir)
         self._recover_downloads()
+        self.tts_recover()
         for item in self._state["downloads"].values():
             if item.get("status") in ("queued", "downloading", "uploading", "verifying"):
                 item.update(status="failed", error="Download interrupted by restart")
@@ -182,7 +187,7 @@ class ModelManager:
         _atomic(self.state_path, json.dumps(self._state, sort_keys=True).encode(), 0o600)
 
     def _entry(self, ident):
-        entry = CATALOG.get(ident) or self._state["imports"].get(ident)
+        entry = CATALOG.get(ident) or TTS_CATALOG.get(ident) or self._state["imports"].get(ident)
         if not entry:
             raise ModelError(404, "Unknown or protected model")
         return entry
@@ -231,8 +236,8 @@ class ModelManager:
             if fd >= 0:
                 os.close(fd)
 
-    async def _engine_models(self):
-        settings = self.settings_provider()
+    async def _engine_models(self, settings=None):
+        settings = settings if settings is not None else self.settings_provider()
         url = settings.get("engine_url", "https://llama.nateshome.net").rstrip("/")
         if url.endswith("/v1"):
             url = url[:-3]
@@ -266,8 +271,8 @@ class ModelManager:
                 ids.update(alias for alias in aliases if isinstance(alias, str))
         return ids
 
-    async def _engine_revision(self, model_id):
-        items = await self._engine_models()
+    async def _engine_revision(self, model_id, settings=None):
+        items = await (self._engine_models() if settings is None else self._engine_models(settings))
         if items is None:
             return None
         for item in items:
@@ -312,13 +317,20 @@ class ModelManager:
                                 if entry["id"] in self._state["registrations"] else None),
                 "read_only": False, "download": dict(download) if download else None,
                 "can_register": verified and bool(runtime_info.get("available")) and entry["id"] not in self._state["registrations"], "warning": WARNING})
+        for entry in TTS_CATALOG.values():
+            try:
+                result.append(await asyncio.to_thread(self.tts_item, entry, ids, self._state["registrations"].get(entry["id"])))
+            except Exception:  # a damaged speech install must not take the speech-to-text models down with it
+                logging.getLogger("speechdock.models").exception("Could not read the state of %s", entry["id"])
         return result
 
     async def downloads(self):
         return [dict(item) for item in self._state["downloads"].values()]
 
-    async def install(self, catalog_id):
+    async def install(self, catalog_id, accept_license=False):
         entry = self._entry(catalog_id)
+        if is_tts(entry):
+            return await self.tts_install(catalog_id, accept_license)
         if catalog_id in self._state["imports"]:
             raise ModelError(409, "Manual imports cannot be installed from the catalog")
         async with self._lock:
@@ -421,6 +433,8 @@ class ModelManager:
         return dict(self._state["downloads"][catalog_id])
 
     def _definition(self, entry):
+        if is_tts(entry):
+            return self.tts_definition(entry)
         root = self.engine_dir
         if not root.startswith("/") or not re.fullmatch(r"/[A-Za-z0-9_./-]+", root) or ".." in Path(root).parts:
             raise ModelError(503, "Unsafe engine model directory")
@@ -439,20 +453,19 @@ class ModelManager:
         if not _regular(self.config_path):
             raise ModelError(503, "llama-swap configuration is unavailable")
         data = self.config_path.read_bytes()
-        yaml = YAML()
-        yaml.preserve_quotes = True
-        yaml.allow_duplicate_keys = False
         try:
-            config = yaml.load(data)
-        except Exception as exc:
-            raise ModelError(409, "Cannot safely parse llama-swap configuration") from exc
-        if not isinstance(config, dict) or not isinstance(config.get("models"), dict):
+            config = llama_yaml.plain(llama_yaml.load(data))
+        except llama_yaml.ConfigLayoutError as exc:
+            raise ModelError(409, str(exc)) from exc
+        if not isinstance(config, dict) or not isinstance(config.get("models") or {}, dict):
             raise ModelError(409, "Unsupported llama-swap configuration")
         if "routing" in config or "matrix" in config:
             raise ModelError(409, "Custom routing cannot be safely modified")
-        if "groups" in config and not isinstance(config["groups"], dict):
+        if "groups" in config and not isinstance(config["groups"] or {}, dict):
             raise ModelError(409, "Unsupported llama-swap groups")
-        return data, yaml, config
+        config["models"] = config.get("models") or {}
+        config["groups"] = config.get("groups") or {}
+        return data, config
 
     def _check_owned(self, config):
         models = config["models"]
@@ -468,10 +481,19 @@ class ModelManager:
                 raise ModelError(409, "The speechdock group already exists and is not owned")
         elif "speechdock" not in groups or _canonical(groups["speechdock"]) != expected_group:
             raise ModelError(409, "The SpeechDock group was changed externally")
+        tts_groups = self._state.get("tts_groups", {})
+        allowed = {"speechdock": {self._entry(k)["model_id"] for k in owned if not is_tts(self._entry(k))}}
+        for ident in owned:
+            if is_tts(self._entry(ident)):
+                name = f"speechdock-tts-{ident}"
+                if name not in groups or _canonical(groups[name]) != tts_groups.get(ident):
+                    raise ModelError(409, "The SpeechDock speech model group was changed externally")
+                allowed[name] = {self._entry(ident)["model_id"]}
+        owned_models = {self._entry(k)["model_id"] for k in owned}
         for group_name, group in groups.items():
             if not isinstance(group, dict) or not isinstance(group.get("members", []), list):
                 raise ModelError(409, "Unsupported group membership")
-            if group_name != "speechdock" and any(member in {self._entry(k)["model_id"] for k in owned} for member in group.get("members", [])):
+            if any(member in owned_models and member not in allowed.get(group_name, ()) for member in group.get("members", [])):
                 raise ModelError(409, "An owned model belongs to another group")
 
     async def _change_registration(self, ident, add, confirm_reload, keep_loaded=None):
@@ -480,7 +502,8 @@ class ModelManager:
             owned = ident in self._state["registrations"]
             if not add and not owned:
                 raise ModelError(409, "Model registration is not owned by SpeechDock")
-            before, yaml, config = self._load_config()
+            before, config = self._load_config()
+            untouched = {name: copy.deepcopy(config[name]) for name in ("models", "groups")}
             self._check_owned(config)
             model_id = entry["model_id"]
             if add and owned:
@@ -496,12 +519,18 @@ class ModelManager:
                         return {"id": ident, "registered": True, "keep_loaded": current_warm, "warning": WARNING}
             if not confirm_reload:
                 raise ModelError(409, "Confirm the llama-swap reload before applying this change")
-            if add and not self.runtimes.get(entry.get("runtime", "whisper.cpp"), {}).get("available"):
+            if add and not is_tts(entry) and not self.runtimes.get(entry.get("runtime", "whisper.cpp"), {}).get("available"):
                 raise ModelError(503, "The required model runtime is unavailable")
-            if add and not await asyncio.to_thread(self._verified, entry):
+            if add and is_tts(entry):
+                if keep_loaded and not entry["can_keep_loaded"]:
+                    raise ModelError(409, "This model needs too much graphics memory to be kept loaded")
+                if not await asyncio.to_thread(self._tts_runtime_deep, entry):
+                    raise ModelError(503, "The speech runtime is not installed or failed its check")
+            if add and not await asyncio.to_thread(self.tts_verified_deep if is_tts(entry) else self._verified, entry):
                 raise ModelError(409, "Install and verify the owned model before registering")
             previous_registrations = dict(self._state["registrations"])
             previous_group = self._state["group"]
+            previous_tts_groups = dict(self._state.get("tts_groups", {}))
             models = config["models"]
             if add:
                 if not owned:
@@ -511,7 +540,7 @@ class ModelManager:
                         raise ModelError(409, "Model ID is already in a group")
                     models[model_id] = self._definition(entry)
                 if keep_loaded is not None:
-                    models[model_id]["ttl"] = 0 if keep_loaded else 180
+                    models[model_id]["ttl"] = 0 if keep_loaded else entry.get("ttl", 180)
                 revision = uuid.uuid4().hex
                 metadata = models[model_id].setdefault("metadata", {})
                 if not isinstance(metadata, dict):
@@ -520,17 +549,43 @@ class ModelManager:
             else:
                 del models[model_id]
             groups = config.setdefault("groups", {})
-            members = [self._entry(k)["model_id"] for k in self._state["registrations"] if add or k != ident]
-            if add and not owned:
-                members.append(model_id)
-            if members:
-                warm = any(models[member].get("ttl") == 0 for member in members)
-                groups["speechdock"] = {"swap": not warm, "exclusive": not warm, "persistent": warm, "members": members}
+            stt_group = self._state["group"]
+            tts_groups = dict(previous_tts_groups)
+            members = []
+            if is_tts(entry):
+                name = f"speechdock-tts-{ident}"
+                if add:
+                    if name in groups and not owned:
+                        raise ModelError(409, "A speech model group with this name already exists and is not owned")
+                    groups[name] = self.tts_group(model_id, models[model_id].get("ttl") == 0)
+                    tts_groups[ident] = _canonical(groups[name])
+                else:
+                    groups.pop(name, None)
+                    tts_groups.pop(ident, None)
             else:
-                del groups["speechdock"]
-            stream = io.StringIO()
-            yaml.dump(config, stream)
-            candidate = stream.getvalue().encode()
+                members = [self._entry(k)["model_id"] for k in self._state["registrations"]
+                           if not is_tts(self._entry(k)) and (add or k != ident)]
+                if add and not owned:
+                    members.append(model_id)
+                if members:
+                    warm = any(models[member].get("ttl") == 0 for member in members)
+                    groups["speechdock"] = {"swap": not warm, "exclusive": not warm, "persistent": warm, "members": members}
+                    stt_group = _canonical(groups["speechdock"])
+                else:
+                    groups.pop("speechdock", None)
+                    stt_group = None
+            # Only the entries SpeechDock owns are spliced into the file as text; every other byte stays as it was.
+            changes = {}
+            for section in ("models", "groups"):
+                for key in set(untouched[section]) | set(config[section]):
+                    if untouched[section].get(key) != config[section].get(key):
+                        changes[(section, key)] = config[section].get(key)
+            if any(not (key == model_id if section == "models" else key == "speechdock" or key.startswith("speechdock-tts-")) for section, key in changes):
+                raise ModelError(409, "Changing the configuration would also change entries SpeechDock does not own, so it was not changed")
+            try:
+                candidate = llama_yaml.checked_splice(before, changes)
+            except llama_yaml.ConfigLayoutError as exc:
+                raise ModelError(409, str(exc)) from exc
             if not self.validator.is_file() or not os.access(self.validator, os.X_OK):
                 raise ModelError(503, "The deployed llama-swap validator is unavailable")
             fd, tmp = tempfile.mkstemp(prefix=".speechdock-validate-", suffix=".yaml", dir=self.config_path.parent)
@@ -566,7 +621,8 @@ class ModelManager:
                 self._state["registrations"][ident] = _canonical(models[model_id])
             else:
                 del self._state["registrations"][ident]
-            self._state["group"] = _canonical(groups["speechdock"]) if members else None
+            self._state["group"] = stt_group
+            self._state["tts_groups"] = tts_groups
             try:
                 self._save()
             except Exception:
@@ -574,6 +630,7 @@ class ModelManager:
                     _atomic(self.config_path, before, stat.S_IMODE(st.st_mode), (st.st_uid, st.st_gid))
                 self._state["registrations"] = previous_registrations
                 self._state["group"] = previous_group
+                self._state["tts_groups"] = previous_tts_groups
                 raise
             # Watcher is poll-based; require the actual engine to report the new state.
             verified = False
@@ -593,6 +650,7 @@ class ModelManager:
                     _atomic(self.config_path, before, stat.S_IMODE(st.st_mode), (st.st_uid, st.st_gid))
                     self._state["registrations"] = previous_registrations
                     self._state["group"] = previous_group
+                    self._state["tts_groups"] = previous_tts_groups
                     self._save()
                     raise ModelError(503, "Engine did not confirm the reload; configuration restored")
                 raise ModelError(409, "Engine did not confirm reload and configuration changed externally; no rollback was attempted")
@@ -604,8 +662,16 @@ class ModelManager:
     async def unregister(self, catalog_id, confirm_reload=False):
         return await self._change_registration(catalog_id, False, confirm_reload)
 
+    async def discard(self, catalog_id, confirm=False):
+        entry = self._entry(catalog_id)
+        if not is_tts(entry):
+            raise ModelError(404, "Only a speech model install can be discarded")
+        return await self.tts_discard(catalog_id, confirm)
+
     async def delete(self, catalog_id, confirm=False):
         entry = self._entry(catalog_id)
+        if is_tts(entry):
+            return await self.tts_delete(catalog_id, confirm)
         if catalog_id in self._state["imports"]:
             raise ModelError(409, "Use the import removal action for manual models")
         if not confirm:
