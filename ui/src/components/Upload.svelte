@@ -17,7 +17,7 @@
   let model = '';
   let available: Model[] = [];
 
-  $: available = models.filter(item => item.registered && (task !== 'translate' || item.translation_capable) && (task !== 'detect' || item.language_detection_capable));
+  $: available = models.filter(item => item.kind !== 'tts' && item.registered && (task !== 'translate' || item.translation_capable) && (task !== 'detect' || item.language_detection_capable));
   $: selected = available.find(item => item.model_id === model);
   $: languageRequired = !!selected?.requires_language && (!language.trim() || language.trim().toLowerCase() === 'auto');
 
@@ -38,7 +38,7 @@
 
   function chooseDefault() {
     const preferred = task === 'translate' ? settings?.translation_model : task === 'detect' ? settings?.detection_model : settings?.transcription_model;
-    const options = models.filter(item => item.registered && (task !== 'translate' || item.translation_capable) && (task !== 'detect' || item.language_detection_capable));
+    const options = models.filter(item => item.kind !== 'tts' && item.registered && (task !== 'translate' || item.translation_capable) && (task !== 'detect' || item.language_detection_capable));
     model = options.find(item => item.model_id === preferred)?.model_id ?? '';
   }
   function taskChanged(event: Event) {

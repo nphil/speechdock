@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { api, type CaptionInfo, type Job } from '../api';
+  import { api, taskLabel, type CaptionInfo, type Job } from '../api';
 
   export let id: string;
   export let onChanged: (() => void) | undefined = undefined;
@@ -127,13 +127,14 @@
   {#if job}
     <div class="job-title"><h3>{job.filename}</h3><span class:failed={job.status === 'failed'} class:complete={job.status === 'completed'} class="status">{job.status}</span></div>
     <dl>
-      <div><dt>Task</dt><dd>{job.task === 'captions' ? 'Dub captions' : job.task === 'inspect' ? 'Audio inspection' : job.task === 'prune' ? 'Audio pruning' : job.task === 'tidy' ? 'Subtitle tidy-up' : job.task === 'sync' ? 'Subtitle sync check' : job.task === 'translate' ? 'Translate to English' : job.task === 'detect' ? 'Detect language' : 'Transcribe'}</dd></div>
-      <div><dt>Language</dt><dd>{job.language}</dd></div>
+      <div><dt>Task</dt><dd>{taskLabel(job.task)}</dd></div>
+      {#if job.task !== 'speech' && job.task !== 'voice'}<div><dt>Language</dt><dd>{job.language}</dd></div>{/if}
       <div><dt>Model</dt><dd>{job.model}</dd></div>
       <div><dt>Source</dt><dd>{job.source}</dd></div>
       <div><dt>Created</dt><dd>{date(job.created_at)}</dd></div>
       <div><dt>Finished</dt><dd>{date(job.finished_at)}</dd></div>
       {#if job.duration_seconds != null}<div><dt>Duration</dt><dd>{Math.round(job.duration_seconds)} seconds</dd></div>{/if}
+      {#if job.status_detail && ['queued', 'running'].includes(job.status)}<div class="wide"><dt>Status</dt><dd>{job.status_detail}</dd></div>{/if}
       {#if job.progress != null && ['running', 'cancelling'].includes(job.status)}<div><dt>Progress</dt><dd>{Math.round(job.progress * 100)}%</dd></div>{/if}
     </dl>
     {#if job.error}<div class="error" role="alert">{job.error}</div>{/if}
@@ -239,6 +240,38 @@
         </table></div>
       </div>
     {/if}
+    {#if job.task === 'speech' && job.speech}
+      {@const sp = job.speech}
+      <div class="result">
+        <h3>Speech</h3>
+        {#each job.result_json?.notes ?? [] as note}<p class="muted">{note}</p>{/each}
+        <dl class="report">
+          <div><dt>Voice</dt><dd>{sp.voice ?? '—'}</dd></div>
+          <div><dt>Audio format</dt><dd>{sp.format === 'wav' ? 'WAV' : 'M4A (AAC)'}</dd></div>
+          <div><dt>Clips finished</dt><dd>{sp.segments_done ?? 0} of {sp.segments_total ?? 0}</dd></div>
+          <div><dt>Need a look</dt><dd>{sp.flagged ?? 0}</dd></div>
+          <div><dt>Audio so far</dt><dd>{(sp.audio_seconds ?? 0).toFixed(1)} seconds</dd></div>
+        </dl>
+        {#if sp.segments?.length}
+          <p class="muted">A clip “needs a look” when SpeechDock listened back and some words did not match the text. It keeps the closest of its tries so you can judge by ear.</p>
+          <ol class="clips">
+            {#each sp.segments as clip (clip.id)}
+              <li>
+                <div class="clip-head"><strong>{clip.id}</strong><span>{clip.status === 'done' ? `${(clip.duration_s ?? 0).toFixed(1)} s · ${clip.attempts} ${clip.attempts === 1 ? "try" : "tries"}${clip.flagged ? ' · needs a look' : ' · words match'}` : clip.status === 'running' ? `Working · ${clip.attempts} ${clip.attempts === 1 ? "try" : "tries"} so far` : clip.status === 'failed' ? 'Failed' : ['failed', 'cancelled'].includes(job.status) ? 'Not made' : 'Waiting'}</span></div>
+                <p class="clip-text">{clip.text}</p>
+                {#if clip.status === 'done'}
+                  <audio controls preload="none" src={api.audioUrl(job.id, clip.id)} aria-label={`Play clip ${clip.id}`}></audio>
+                  <a class="button" href={api.audioUrl(job.id, clip.id)} download>Download</a>
+                  {#if clip.flagged && clip.transcript}<p class="heard"><strong>It heard:</strong> {clip.transcript}</p>{/if}
+                {/if}
+              </li>
+            {/each}
+          </ol>
+        {/if}
+      </div>
+    {:else if job.task === 'voice' && job.speech}
+      <div class="result"><h3>Voice</h3><p>{job.status === 'completed' ? `The voice “${job.speech.name ?? job.speech.voice}” was created. Find it in Speech.` : job.status === 'failed' ? 'No voice was saved.' : 'The voice is not saved until SpeechDock has checked it.'}</p></div>
+    {/if}
     {#if job.result_available && job.task === 'detect' && job.detection}
       <div class="result"><h3>Detected language</h3><p>{job.detection.detected_language} <span>({job.detection.language_code})</span></p></div>
     {:else if job.result_available && job.task !== 'detect'}
@@ -280,4 +313,5 @@
   button,.button{font:inherit;min-height:var(--lu-target);border-radius:var(--lu-radius-control);border:1px solid var(--lu-edge);padding:.55rem .9rem;background:var(--lu-glass);color:var(--lu-ink);cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;justify-content:center}button:disabled{opacity:.55;cursor:not-allowed}.danger{color:var(--lu-danger)}.text-button{border:0;background:none;padding:0;min-height:0;color:inherit;text-decoration:underline}.error{color:var(--lu-danger);margin:1rem 0;overflow-wrap:anywhere}.confirmation p{margin-bottom:.8rem}.quiet:hover,.button:hover{background:var(--lu-sheet)}button:focus-visible,.button:focus-visible{outline:2px solid var(--lu-accent);outline-offset:2px}
   @media(max-width:480px){dl{grid-template-columns:1fr 1fr}.heading{align-items:center}}
   @media(max-width:400px){.detail{padding:12px;min-width:0}.heading,.job-title{flex-wrap:wrap}.heading > div{min-width:0}.preview{padding:12px}.actions button,.actions a{max-width:100%;overflow-wrap:anywhere}dl{grid-template-columns:minmax(0,1fr)}}
+.clips{list-style:none;padding:0;margin:.8rem 0 0;display:grid}.clips li{display:grid;gap:.5rem;justify-items:start;padding:.9rem 0;border-top:1px solid var(--lu-edge);min-width:0;max-width:100%}.clip-head{display:flex;flex-wrap:wrap;gap:.3rem .9rem}.clip-head span,.muted{color:var(--lu-ink-2);font-size:.85rem}.clip-text,.heard{margin:0!important;overflow-wrap:anywhere;line-height:1.5;font-size:.9rem}.heard{background:var(--lu-material-well);padding:.5rem .7rem;border-radius:var(--lu-radius-control)}.clips audio{width:100%;max-width:26rem}
 </style>

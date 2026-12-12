@@ -8,6 +8,7 @@ import re
 import shutil
 import wave
 from contextlib import asynccontextmanager
+from typing import Literal
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit, urlunsplit
@@ -35,6 +36,9 @@ from .sync_ledger import SyncLedger
 from .sync_schedule import SyncScheduler
 from .sync_service import TitleIndex, attach_sync_routes, run_sync_job
 from .tidy_service import attach_tidy_routes, job_failed, run_tidy_job
+from .speech import Releaser, release_for_waiting_job, run_speech_job, run_voice_job
+from .speech_routes import attach_speech_routes
+from .voices import Voices
 from .watch import Watcher
 
 DATA_DIR = Path(os.environ.get("SPDOCK_DATA_DIR", "/data"))
@@ -78,6 +82,10 @@ class SettingsPatch(BaseModel):
     default_language: str | None = None
     auto_captions: bool | None = Field(default=None, strict=True)
     auto_tidy: bool | None = Field(default=None, strict=True)
+    speech_max_tries: int | None = Field(default=None, ge=1, le=10, strict=True)
+    speech_wer_threshold: float | None = Field(default=None, ge=0, le=0.5)
+    speech_default_voice: str | None = Field(default=None, max_length=40)
+    speech_default_format: Literal["m4a", "wav"] | None = None
     subtitle_sync: Literal["off", "report", "fix"] | None = None
     subtitle_wording: Literal["off", "report", "fix"] | None = None
     wording_bar: float | None = Field(default=None, ge=0.80, le=1.0)
@@ -145,6 +153,10 @@ async def model_for(app: FastAPI, model: str, task: str, *, strict: bool = False
             raise ValueError(f"Model '{model}' is not available. Install and register it in Models first.")
         if strict:
             raise EngineUnavailable("The speech engine cannot be reached, so the model cannot be confirmed yet")
+    # A speech model only makes speech and a transcription model never does: the kind must fit the task wherever a
+    # model is chosen (settings, a request, a running job), not only where one screen happens to filter the list.
+    if (item.get("kind") == "tts") != (task == "speech"):
+        raise ValueError(f"Model '{model}' makes speech and cannot be used for {task}." if task != "speech" else f"Model '{model}' does not make speech.")
     if task == "translate" and not item["translation_capable"]:
         raise ValueError(f"Model '{model}' cannot translate. Select a translation-capable model.")
     if task == "detect" and not item.get("language_detection_capable", False):
@@ -192,6 +204,9 @@ def make_processor(app: FastAPI, store: Store):
 
         async def waiting(reason: str, waited: float) -> None:
             await progress(None)  # a job cancelled while it waits for the engine stops waiting
+            # A model that cannot start because the card is full: let go of SpeechDock's own speech model, if it
+            # may be the one holding the memory (it never touches a model it did not register).
+            await release_for_waiting_job(app, reason)
 
         if job["task"] == "prune":
             return await run_prune(job=job, progress=progress)  # mkvmerge and ffmpeg only, no speech engine
@@ -210,6 +225,10 @@ def make_processor(app: FastAPI, store: Store):
                 return Engine(gate_settings, runtime=item["runtime"], architecture=item["architecture"], on_wait=waiting)
             return await run_inspection(job=job, progress=progress, engine_for_detection=engine_for_detection, model=job["model"],
                                         vad_model=Path(os.environ.get("SPDOCK_VAD_MODEL", "/opt/speechdock/models/silero-vad-v5.1.onnx")))
+        if job["task"] == "speech":
+            return await run_speech_job(app, job, progress)  # the speech model and the captions model, in the shared engine
+        if job["task"] == "voice":
+            return await run_voice_job(app, job, progress)
         item = await ready_model(app, job["model"], "transcribe" if job["task"] == "captions" else job["task"], make_wait(settings, waiting))
         if job["task"] == "captions":
             return await run_caption_job(
@@ -281,6 +300,9 @@ async def lifespan(app: FastAPI):
         store.update_settings({"engine_url": normalized})
     models = ModelManager(DATA_DIR, store.get_settings)
     app.state.store, app.state.models = store, models
+    app.state.voices = Voices(store)
+    app.state.voices.reconcile()
+    app.state.tts_release = Releaser()
     app.state.ledger = Ledger(store.db)
     shutil.rmtree(DATA_DIR / "captions-work", ignore_errors=True)
     tidy.LIBRARIES = tuple(media.media_roots().values())
@@ -322,6 +344,7 @@ attach_alignment_routes(app)
 attach_caption_routes(app, model_for)
 attach_tidy_routes(app)
 attach_sync_routes(app)
+attach_speech_routes(app, model_for)
 
 
 @app.exception_handler(RequestValidationError)
@@ -419,6 +442,13 @@ async def patch_settings(request: Request, patch: SettingsPatch):
                 await model_for(request.app, changes[key], task, strict=True)
             except ValueError as exc:
                 raise HTTPException(422, clean_error(exc)) from exc
+    second = changes.get("wording_second_model")
+    if second is not None:
+        found = next((item for item in await request.app.state.models.list_models() if item["model_id"] == second), None)
+        if found is not None and found.get("kind") == "tts":
+            raise HTTPException(422, f"Model '{second}' makes speech and cannot listen to a recording.")
+    if changes.get("speech_default_voice") and not request.app.state.voices.exists(changes["speech_default_voice"]):
+        raise HTTPException(422, "That voice does not exist")
     return request.app.state.store.update_settings(changes)
 
 
@@ -456,9 +486,19 @@ async def remove_model_import(request: Request, catalog_id: str, confirm: bool =
     return await request.app.state.models.remove_import(catalog_id, confirm=confirm)
 
 
+class InstallBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    accept_license: bool = Field(default=False, strict=True)
+
+
+@app.get("/api/models/{catalog_id}/license")
+async def model_license(request: Request, catalog_id: str):
+    return request.app.state.models.tts_license(catalog_id)
+
+
 @app.post("/api/models/{catalog_id}/download")
-async def install_model(request: Request, catalog_id: str):
-    return await request.app.state.models.install(catalog_id)
+async def install_model(request: Request, catalog_id: str, body: InstallBody | None = None):
+    return await request.app.state.models.install(catalog_id, body.accept_license if body else False)
 
 
 @app.post("/api/models/{catalog_id}/cancel-download")
@@ -474,6 +514,11 @@ async def register_model(request: Request, catalog_id: str, body: RegisterBody):
 @app.delete("/api/models/{catalog_id}/registration")
 async def unregister_model(request: Request, catalog_id: str, confirm_reload: bool = False):
     return await request.app.state.models.unregister(catalog_id, confirm_reload)
+
+
+@app.delete("/api/models/{catalog_id}/partial")
+async def discard_partial_install(request: Request, catalog_id: str, confirm: bool = False):
+    return await request.app.state.models.discard(catalog_id, confirm)
 
 
 @app.delete("/api/models/{catalog_id}/files")

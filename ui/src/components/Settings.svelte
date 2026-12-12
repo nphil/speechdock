@@ -1,10 +1,12 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { api, type Model, type Settings, type EngineProbe } from '../api';
+  import { api, type Model, type Settings, type EngineProbe, type Voice } from '../api';
 
   let settings: Settings | null = null;
   let original: Settings | null = null;
   let models: Model[] = [];
+  let voices: Voice[] = [];
+  let tolerance = 3;
   let loading = true;
   let saving = false;
   let testing = false;
@@ -19,10 +21,10 @@
   let disposed = false;
 
   const message = (reason: unknown) => reason instanceof Error ? reason.message : 'Something went wrong. Please try again.';
-  $: transcriptionModels = models.filter(model => model.registered);
+  $: transcriptionModels = models.filter(model => model.registered && model.kind !== 'tts');
   $: webhook = endpoint + '/api/captions/webhook';
-  $: translationModels = models.filter(model => model.registered && model.translation_capable);
-  $: detectionModels = models.filter(model => model.registered && model.language_detection_capable);
+  $: translationModels = models.filter(model => model.kind !== 'tts' && model.registered && model.translation_capable);
+  $: detectionModels = models.filter(model => model.kind !== 'tts' && model.registered && model.language_detection_capable);
 
   function applyTheme(value: 'system' | 'light' | 'dark') {
     theme = value;
@@ -33,6 +35,7 @@
 
   async function save() {
     if (!settings || !original || saving) return;
+    settings.speech_wer_threshold = Math.round(tolerance * 10) / 1000;
     const defaultModel = models.find(model => model.model_id === settings?.transcription_model);
     if (defaultModel?.requires_language && (!settings.default_language.trim() || settings.default_language.trim().toLowerCase() === 'auto')) {
       error = 'The default transcription model needs an explicit default language.'; return;
@@ -74,9 +77,10 @@
       const saved = localStorage.getItem('speechdock-theme');
       if (saved === 'light' || saved === 'dark' || saved === 'system') theme = saved;
     } catch { /* Theme remains usable for this session. */ }
-    void Promise.allSettled([api.settings(), api.models()]).then(([settingsResult, modelsResult]) => {
+    void Promise.allSettled([api.settings(), api.models(), api.voices()]).then(([settingsResult, modelsResult, voicesResult]) => {
       if (disposed) return;
-      if (settingsResult.status === 'fulfilled') { settings = { ...settingsResult.value }; original = { ...settingsResult.value }; }
+      if (voicesResult.status === 'fulfilled') voices = voicesResult.value;
+      if (settingsResult.status === 'fulfilled') { settings = { ...settingsResult.value }; original = { ...settingsResult.value }; tolerance = Math.round(settingsResult.value.speech_wer_threshold * 1000) / 10; }
       else error = message(settingsResult.reason);
       if (modelsResult.status === 'fulfilled') models = modelsResult.value.items;
       else modelError = `Model choices could not be loaded: ${message(modelsResult.reason)}`;
@@ -128,6 +132,26 @@
           </label>
           <label>Default language<input required type="text" bind:value={settings.default_language} spellcheck="false" /><span>Use auto for detection, or a supported language name or code, such as English or en.</span></label>
           <div class="columns"><label>Maximum upload <span>MB</span><input type="number" required min="1" max="10240" step="1" bind:value={settings.max_upload_mb} /></label><label>History retention <span>days</span><input type="number" required min="1" max="3650" step="1" bind:value={settings.retention_days} /></label></div>
+        </div>
+      </section>
+      <section class="group" aria-labelledby="speech-settings-heading">
+        <div class="group-intro"><h2 id="speech-settings-heading">Speech</h2><p>Used when a program asks SpeechDock to speak and does not choose for itself.</p></div>
+        <div class="fields">
+          <label>Default voice
+            <select bind:value={settings.speech_default_voice}>
+              <option value="">None: a request must name a voice</option>
+              {#if settings.speech_default_voice && !voices.some(voice => voice.id === settings?.speech_default_voice)}<option value={settings.speech_default_voice}>{settings.speech_default_voice} (not found)</option>{/if}
+              {#each voices as voice (voice.id)}<option value={voice.id}>{voice.name}</option>{/each}
+            </select>
+            <span>Create voices on the Speech page.</span>
+          </label>
+          <label>Default audio format
+            <select bind:value={settings.speech_default_format}><option value="m4a">M4A (small files, plays almost everywhere)</option><option value="wav">WAV (large, uncompressed)</option></select>
+          </label>
+          <div class="columns">
+            <label>Tries per clip<input type="number" required min="1" max="10" step="1" bind:value={settings.speech_max_tries} /><span>If the words of a clip do not match, it is made again with a different seed, up to this many times.</span></label>
+            <label>Allowed word mistakes <span>percent</span><input type="number" required min="0" max="50" step="0.5" bind:value={tolerance} /><span>SpeechDock listens to each clip. A clip with more wrong words than this is marked as needing a look. 3 means about 3 in 100 words.</span></label>
+          </div>
         </div>
       </section>
       <section class="group" aria-labelledby="captions-heading">

@@ -121,6 +121,10 @@ The composer groups a native file chooser, task, spoken language and model field
 
 Models appear as separated entries within a shared card, with descriptive facts, text status, progress and actions appropriate to their state. Shared read-only models are identified as such. Registration, unregistration and file deletion use browser confirmations that describe their effects. Settings use grouped sheets with explanatory introductions, labelled controls, inline feedback and a dedicated save action. Appearance offers System, Light and Dark; the choice is saved in the browser when possible, and System follows the device preference.
 
+### Speech and licences
+
+Installing a model with a licence shows the licence section inside the model's row: a plain-language summary, the full text on demand in a keyboard-scrollable region, and an explicit checkbox that unlocks Install. Size, graphics-memory, speed and start-up facts are stated with measured wording, never invented. The Speech page uses the Settings group layout: text left, controls right. Voices are a plain list with row actions; a delete asks inline. A started clip shows one calm status line (in line, making speech, paused, waiting for graphics memory) with a stop button, then a player with download. Clips whose words did not match say so and show what was heard. Job detail lists clips as stacked rows (id, length, tries, a plain "words match" or "needs a look", player), not a table, so it reflows at 320 px.
+
 ### Accessibility and motion
 
 Use semantic sections, labels, named navigation and native controls. Loading and success feedback use status announcements; errors use alerts, and download progress has an accessible label. Preserve keyboard-visible focus, wrapping at narrow widths and a usable layout at increased text size. Reduced-motion preferences suppress animation and transitions globally. These are implementation decisions, not a claim of certification or of a particular performance tier.

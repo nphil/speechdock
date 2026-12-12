@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import shutil
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -27,10 +29,26 @@ class JobConflict(ValueError):
     pass
 
 
+class JobVoiceGone(JobConflict):
+    """The voice a speech job was queued for was deleted before the job was stored."""
+
+
+class JobYield(Exception):
+    """Raised by a long job between two pieces of work to give the queue back: the job is put back as
+    waiting with everything it finished so far, and runs again when no shorter work is waiting."""
+
+
 MAX_CAPTION_QUEUE = 5000
 MAX_INSPECT_QUEUE = 200  # inspections and prunings each
-PATH_TASKS = ("captions", "inspect", "prune", "tidy", "sync")  # jobs whose input is a path in a mount, not a spooled upload
+PATH_TASKS = ("captions", "inspect", "prune", "tidy", "sync", "speech", "voice")  # jobs whose input is not a spooled upload
 MAX_RESTARTS = 3  # a job that keeps being cut short by restarts stops being retried
+MAX_SPEECH_QUEUE = 20  # waiting narration jobs; the short interactive ones (say-this, voice design) have a lower cap
+MAX_INTERACTIVE_SPEECH = 10
+# A narration job: long, saved piece by piece, and the first to step aside. Everything else (including a short
+# interactive speech job) runs before it, so it never holds up other work for more than one clip.
+BATCH_SPEECH = "(task='speech' AND COALESCE(json_extract(payload,'$.interactive'),0)=0)"
+# A job that stepped aside because its model could not start is not eligible again until the time saved with it.
+ELIGIBLE = "COALESCE(json_extract(payload,'$.not_before'),0) <= ?"
 RESTART_GAVE_UP = f"Processing was interrupted by a restart {MAX_RESTARTS} times and was not retried again"
 
 
@@ -65,6 +83,11 @@ class JobManager:
         path.unlink(missing_ok=True)
         path.with_suffix(".pcm").unlink(missing_ok=True)
 
+    def _remove_job_files(self, job_id: str) -> None:
+        """Everything a finished job keeps on disk besides its spooled upload: speech clips."""
+        self._path(job_id)
+        shutil.rmtree(self.store.speech_dir / job_id, ignore_errors=True)
+
     async def _notify(self) -> None:
         async with self._changed:
             self._changed.notify_all()
@@ -78,7 +101,7 @@ class JobManager:
         # upload, or the caption path) is still there. A cancel that had not finished stays a cancel.
         with self.store.db:
             self.store.db.execute("UPDATE jobs SET status='cancelled', finished_at=? WHERE status='cancelling'", (now,))
-            self.store.db.execute("UPDATE jobs SET status='queued', started_at=NULL, progress=NULL, restarts=restarts+1 WHERE status='running' AND restarts<?", (MAX_RESTARTS,))
+            self.store.db.execute("UPDATE jobs SET status='queued', started_at=NULL, progress=CASE WHEN task IN ('speech','voice') THEN COALESCE(progress,0) ELSE NULL END, restarts=restarts+1 WHERE status='running' AND restarts<?", (MAX_RESTARTS,))
             self.store.db.execute("UPDATE jobs SET status='failed', finished_at=?, error=? WHERE status='running'", (now, RESTART_GAVE_UP))
         queued = self.store.db.execute("SELECT id, task FROM jobs WHERE status='queued'").fetchall()
         live = {row["id"] for row in queued}
@@ -96,6 +119,11 @@ class JobManager:
                 except JobNotFound:
                     continue
                 path.unlink(missing_ok=True)
+        if self.store.speech_dir.is_dir():
+            known = {row[0] for row in self.store.db.execute("SELECT id FROM jobs WHERE task IN ('speech','voice')")}
+            for path in self.store.speech_dir.iterdir():
+                if path.name not in known:
+                    shutil.rmtree(path, ignore_errors=True)
         await self.cleanup()
         self._worker = asyncio.create_task(self._run())
         self._wake.set()
@@ -106,7 +134,7 @@ class JobManager:
         now = utcnow()
         with self.store.db:
             self.store.db.execute("UPDATE jobs SET status='cancelled', finished_at=? WHERE id=? AND status='cancelling'", (now, job_id))
-            requeued = self.store.db.execute("UPDATE jobs SET status='queued', started_at=NULL, progress=NULL, restarts=restarts+1 WHERE id=? AND status='running' AND restarts<?", (job_id, MAX_RESTARTS)).rowcount
+            requeued = self.store.db.execute("UPDATE jobs SET status='queued', started_at=NULL, progress=CASE WHEN task IN ('speech','voice') THEN COALESCE(progress,0) ELSE NULL END, restarts=restarts+1 WHERE id=? AND status='running' AND restarts<?", (job_id, MAX_RESTARTS)).rowcount
             self.store.db.execute("UPDATE jobs SET status='failed', finished_at=?, error=? WHERE id=? AND status='running'", (now, RESTART_GAVE_UP, job_id))
         return bool(requeued)
 
@@ -252,6 +280,89 @@ class JobManager:
         await self._notify()
         return self.store.get_job(job_id), True
 
+    def other_work_waiting(self) -> bool:
+        """Whether anything other than a narration job is ready to run now."""
+        return self.store.db.execute(f"SELECT 1 FROM jobs WHERE status='queued' AND NOT {BATCH_SPEECH} AND {ELIGIBLE} LIMIT 1", (time.time(),)).fetchone() is not None
+
+    def other_models_waiting(self) -> bool:
+        """Whether a job that needs a model other than the speech models (so it may need their graphics memory) is ready to run."""
+        return self.store.db.execute(f"SELECT 1 FROM jobs WHERE status='queued' AND task NOT IN ('speech','voice') AND {ELIGIBLE} LIMIT 1", (time.time(),)).fetchone() is not None
+
+    def _payload(self, job_id: str):
+        row = self.store.db.execute("SELECT payload FROM jobs WHERE id=?", (job_id,)).fetchone()
+        return (json.loads(row[0] or "{}") if row else None)
+
+    def _store_payload(self, job_id: str, payload: dict) -> None:
+        with self.store.db:
+            self.store.db.execute("UPDATE jobs SET payload=? WHERE id=?", (json.dumps(payload), job_id))
+
+    def wait_since(self, job_id: str, key: str = "speech", now: float | None = None, *, clear: bool = False) -> float | None:
+        """When this job first started waiting for graphics memory for one operation (``key``: "speech" for making a clip,
+        "check" for the word check), in seconds since the epoch. It is kept in the job's own record so a pause for other work
+        or a restart does not give a fresh allowance, and it is forgotten only when that same operation succeeds (``clear``):
+        another operation succeeding says nothing about this one."""
+        payload = self._payload(job_id)
+        if payload is None:
+            return None
+        waits = payload.setdefault("memory_wait_since", {})
+        if not isinstance(waits, dict):
+            waits = payload["memory_wait_since"] = {}
+        if clear:
+            if key in waits:
+                waits.pop(key)
+                self._store_payload(job_id, payload)
+            return None
+        if key not in waits:
+            waits[key] = time.time() if now is None else now
+            self._store_payload(job_id, payload)
+        return waits[key]
+
+    def defer(self, job_id: str, seconds: float) -> None:
+        """Keep this job out of the queue for ``seconds``: its model cannot start, so other ready work should run first."""
+        payload = self._payload(job_id)
+        if payload is not None:
+            payload["not_before"] = time.time() + seconds
+            self._store_payload(job_id, payload)
+
+    def set_detail(self, job_id: str, text: str | None) -> None:
+        """A short plain-language note shown with a running or waiting job (for example, why it is not moving)."""
+        with self.store.db:
+            self.store.db.execute("UPDATE jobs SET status_detail=? WHERE id=?", (text, job_id))
+
+    async def submit_speech(self, *, source: str, voice: str, model: str, fmt: str, segments: list[dict], interactive: bool, label: str) -> dict:
+        """Queue a speech job: clips for the given segments in a stored voice, saved one by one as they finish."""
+        request = {"voice": voice, "format": fmt, "interactive": interactive}
+        return await self._submit_speech_job("speech", source=source, model=model, filename=label, request=request, segments=segments, interactive=interactive)
+
+    async def submit_voice(self, *, source: str, model: str, voice_id: str, name: str, description: str, anchor_text: str) -> dict:
+        """Queue the making of a designed voice: one anchor clip from the description, checked like any other clip."""
+        request = {"voice_id": voice_id, "name": name, "description": description, "model": model, "anchor_text": anchor_text, "interactive": True}
+        return await self._submit_speech_job("voice", source=source, model=model, filename=f"Voice: {name}"[:255], request=request, segments=[], interactive=True)
+
+    async def _submit_speech_job(self, task: str, *, source: str, model: str, filename: str, request: dict, segments: list[dict], interactive: bool) -> dict:
+        async with self._lock:
+            if self._closing:
+                raise JobConflict("The job queue is shutting down")
+            if interactive:
+                waiting = self.store.db.execute(f"SELECT COUNT(*) FROM jobs WHERE status='queued' AND task IN ('speech','voice') AND NOT {BATCH_SPEECH}").fetchone()[0]
+            else:
+                waiting = self.store.db.execute(f"SELECT COUNT(*) FROM jobs WHERE status='queued' AND {BATCH_SPEECH}").fetchone()[0]
+            if waiting >= (MAX_INTERACTIVE_SPEECH if interactive else MAX_SPEECH_QUEUE):
+                raise QueueFull("The speech queue is full")
+            # The voice was looked up before the engine was asked about the model; it may have been deleted since.
+            if task == "speech" and self.store.db.execute("SELECT 1 FROM voices WHERE id=?", (request["voice"],)).fetchone() is None:
+                raise JobVoiceGone("The voice no longer exists")
+            job_id = str(uuid.uuid4())
+            with self.store.db:
+                self.store.db.execute(
+                    "INSERT INTO jobs(id,source,filename,task,language,model,encode,status,created_at,progress,payload) VALUES(?,?,?,?,?,?,1,'queued',?,0,?)",
+                    (job_id, source, re.sub(r"[\x00-\x1f\x7f]", " ", filename)[:255], task, "en", model, utcnow(), json.dumps(request)))
+                self.store.db.executemany("INSERT INTO speech_segments(job_id,idx,seg_id,text) VALUES(?,?,?,?)",
+                                          [(job_id, index, seg["id"], seg["text"]) for index, seg in enumerate(segments)])
+        self._wake.set()
+        await self._notify()
+        return self.store.get_job(job_id)
+
     async def annotate(self, job_id: str, note: str) -> dict:
         """Attach a caller's note (its decision, for example) to an inspection or pruning job."""
         async with self._lock:
@@ -304,6 +415,7 @@ class JobManager:
             with self.store.db:
                 self.store.db.execute("DELETE FROM jobs WHERE id=?", (job_id,))
             self._remove_upload(job_id)
+            self._remove_job_files(job_id)
         await self._notify()
 
     async def cleanup(self) -> None:
@@ -314,6 +426,7 @@ class JobManager:
                 self.store.db.executemany("DELETE FROM jobs WHERE id=?", [(row[0],) for row in rows])
             for row in rows:
                 self._remove_upload(row[0])
+                self._remove_job_files(row[0])
         if rows:
             await self._notify()
 
@@ -325,17 +438,18 @@ class JobManager:
                 # in the order it was queued, so a tidy-up queued behind a caption job sees its result. Subtitle sync
                 # checks come last of all.
                 # Library-wide sync work (sweep, most-watched) waits behind a check someone asked for or a new import.
-                row = self.store.db.execute("SELECT id FROM jobs WHERE status='queued' ORDER BY (CASE WHEN task='sync' AND source IN ('sweep','most-watched') THEN 3 WHEN task='sync' THEN 2 WHEN task IN ('captions','tidy') THEN 1 ELSE 0 END), created_at, rowid LIMIT 1").fetchone()
+                row = self.store.db.execute(f"SELECT id FROM jobs WHERE status='queued' AND {ELIGIBLE} ORDER BY (CASE WHEN {BATCH_SPEECH} THEN 4 WHEN task='sync' AND source IN ('sweep','most-watched') THEN 3 WHEN task='sync' THEN 2 WHEN task IN ('captions','tidy') THEN 1 ELSE 0 END), created_at, rowid LIMIT 1", (time.time(),)).fetchone()
                 if row:
                     job_id = row[0]
                     with self.store.db:
-                        self.store.db.execute("UPDATE jobs SET status='running',started_at=?,progress=0 WHERE id=?", (utcnow(), job_id))
+                        self.store.db.execute("UPDATE jobs SET status='running',started_at=?,progress=COALESCE(progress,0),status_detail=NULL WHERE id=?", (utcnow(), job_id))
                     job = self.store.get_job(job_id, internal=True)
                     self._active_id = job_id
                     self._active = asyncio.create_task(self.processor(job, self._path(job_id), self._progress(job_id)))
             if not row:
+                later = self.store.db.execute("SELECT MIN(json_extract(payload,'$.not_before')) FROM jobs WHERE status='queued'").fetchone()[0]
                 try:
-                    await asyncio.wait_for(self._wake.wait(), timeout=3600)
+                    await asyncio.wait_for(self._wake.wait(), timeout=3600 if later is None else max(0.2, min(3600, later - time.time())))
                 except TimeoutError:
                     await self.cleanup()
                 continue
@@ -351,6 +465,11 @@ class JobManager:
                         status, error = "completed", None
                     with self.store.db:
                         self.store.db.execute("UPDATE jobs SET status=?,finished_at=?,progress=?,duration_seconds=COALESCE(?,duration_seconds),error=?,result_text=?,result_json=? WHERE id=?", (status, utcnow(), 1.0 if status == "completed" else current["progress"], result.get("duration_seconds"), error, result.get("result_text") if status == "completed" else None, json.dumps(result["result_json"]) if status == "completed" and result.get("result_json") is not None else None, job_id))
+            except JobYield as paused:
+                keep_upload = True
+                with self.store.db:
+                    self.store.db.execute("UPDATE jobs SET status='cancelled', finished_at=? WHERE id=? AND status='cancelling'", (utcnow(), job_id))
+                    self.store.db.execute("UPDATE jobs SET status='queued', started_at=NULL, status_detail=? WHERE id=? AND status='running'", (str(paused) or None, job_id))
             except asyncio.CancelledError:
                 if self._closing:
                     keep_upload = self._interrupted(job_id)

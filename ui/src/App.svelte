@@ -1,14 +1,15 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { Activity as ActivityIcon, Boxes, Captions, Settings as SettingsIcon, Cpu, Plus } from 'lucide-svelte';
+  import { Activity as ActivityIcon, Boxes, Captions, Settings as SettingsIcon, Cpu, Plus, AudioLines } from 'lucide-svelte';
   import Activity from './components/Activity.svelte';
   import Upload from './components/Upload.svelte';
   import Models from './components/Models.svelte';
   import Settings from './components/Settings.svelte';
   import Subtitles from './components/Subtitles.svelte';
+  import Speech from './components/Speech.svelte';
   import { api, type Overview } from './api';
 
-  type Page = 'activity' | 'subtitles' | 'models' | 'settings';
+  type Page = 'activity' | 'subtitles' | 'models' | 'speech' | 'settings';
   let page: Page = 'activity';
   let overview: Overview | null = null;
   let overviewError = '';
@@ -45,6 +46,7 @@
       <button class:current={page === 'activity'} aria-current={page === 'activity' ? 'page' : undefined} onclick={() => navigate('activity')}><ActivityIcon size={20} aria-hidden="true" />Activity</button>
       <button class:current={page === 'subtitles'} aria-current={page === 'subtitles' ? 'page' : undefined} onclick={() => navigate('subtitles')}><Captions size={20} aria-hidden="true" />Subtitles</button>
       <button class:current={page === 'models'} aria-current={page === 'models' ? 'page' : undefined} onclick={() => navigate('models')}><Boxes size={20} aria-hidden="true" />Models</button>
+      <button class:current={page === 'speech'} aria-current={page === 'speech' ? 'page' : undefined} onclick={() => navigate('speech')}><AudioLines size={20} aria-hidden="true" />Speech</button>
       <button class:current={page === 'settings'} aria-current={page === 'settings' ? 'page' : undefined} onclick={() => navigate('settings')}><SettingsIcon size={20} aria-hidden="true" />Settings</button>
     </nav>
     <div class="engine" aria-live="polite">
@@ -60,12 +62,14 @@
       {#key activityVersion}<Activity />{/key}
     {:else if page === 'subtitles'}<Subtitles />
     {:else if page === 'models'}<Models />
+    {:else if page === 'speech'}<Speech onNavigate={navigate} />
     {:else}<Settings />{/if}
   </main>
   {#if page === 'activity'}<aside class="composer" id="new-job" aria-label="New job"><Upload onChanged={jobSubmitted} /></aside>{/if}
   <nav class="mobile-nav" aria-label="Mobile navigation">
     <button class:current={page === 'activity'} aria-current={page === 'activity' ? 'page' : undefined} onclick={() => navigate('activity')}><ActivityIcon size={20} aria-hidden="true" />Activity</button>
     <button class:current={page === 'models'} aria-current={page === 'models' ? 'page' : undefined} onclick={() => navigate('models')}><Boxes size={20} aria-hidden="true" />Models</button>
+    <button class:current={page === 'speech'} aria-current={page === 'speech' ? 'page' : undefined} onclick={() => navigate('speech')}><AudioLines size={20} aria-hidden="true" />Speech</button>
     <button class:current={page === 'settings'} aria-current={page === 'settings' ? 'page' : undefined} onclick={() => navigate('settings')}><SettingsIcon size={20} aria-hidden="true" />Settings</button>
   </nav>
 </div>
