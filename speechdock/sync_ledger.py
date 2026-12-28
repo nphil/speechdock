@@ -19,6 +19,7 @@ from .store import utcnow
 
 STATUSES = ("in_sync", "fixed", "replaced", "generated", "out_of_sync", "attention", "review", "undone", "pending")
 WORDING_STATES = ("ok", "edited", "matched", "unchanged")  # "" = checked, no wording score possible; NULL = not scored yet
+TEXT_PASS = 1  # raise it when a new version can put more of a subtitle's text right
 SETTLED = ("in_sync", "fixed", "replaced", "generated", "review", "undone")  # nothing more to do until something changes
 
 _SCHEMA = """
@@ -27,7 +28,7 @@ CREATE TABLE IF NOT EXISTS subtitle_sync (
     verdict TEXT, detail TEXT NOT NULL DEFAULT '', actions TEXT NOT NULL DEFAULT '[]',
     sub_sha256 TEXT, sub_size INTEGER, sub_mtime_ns INTEGER, video_size INTEGER, video_mtime_ns INTEGER,
     job_id TEXT, failures INTEGER NOT NULL DEFAULT 0, notified INTEGER NOT NULL DEFAULT 0,
-    checked_at TEXT, updated_at TEXT NOT NULL, wording_state TEXT, wording TEXT
+    checked_at TEXT, updated_at TEXT NOT NULL, wording_state TEXT, wording TEXT, text_pass INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS subtitle_sync_status ON subtitle_sync(status);
 CREATE INDEX IF NOT EXISTS subtitle_sync_video ON subtitle_sync(video);
@@ -63,6 +64,8 @@ class SyncLedger:
         if "wording_state" not in {row[1] for row in self.db.execute("PRAGMA table_info(subtitle_sync)")}:
             self.db.execute("ALTER TABLE subtitle_sync ADD COLUMN wording_state TEXT")  # 0.8.0: the subtitle wording score
             self.db.execute("ALTER TABLE subtitle_sync ADD COLUMN wording TEXT")
+        if "text_pass" not in {row[1] for row in self.db.execute("PRAGMA table_info(subtitle_sync)")}:
+            self.db.execute("ALTER TABLE subtitle_sync ADD COLUMN text_pass INTEGER NOT NULL DEFAULT 0")  # 0.10.0: see unread()
         # 0.7.0-0.7.4 checked dub captions against the original-language audio (timing only) and left unconfirmed
         # timing-only readings for review: check both again now that dub captions are heard against the English dub.
         self.db.execute("UPDATE subtitle_sync SET status='pending' WHERE (kind='cc' AND json_extract(verdict,'$.mode')='timing') "
@@ -117,7 +120,7 @@ class SyncLedger:
             self.db.execute(
                 "INSERT INTO subtitle_sync(subtitle,video,kind,status,updated_at) VALUES(?,?,?,'pending',?) "
                 "ON CONFLICT(subtitle) DO UPDATE SET video=excluded.video,kind=excluded.kind,status='pending',verdict=NULL,"
-                "detail='',actions='[]',wording_state=NULL,wording=NULL,job_id=NULL,failures=0,notified=0,updated_at=excluded.updated_at", (str(subtitle), str(video), kind, utcnow()))
+                "detail='',actions='[]',wording_state=NULL,wording=NULL,text_pass=0,job_id=NULL,failures=0,notified=0,updated_at=excluded.updated_at", (str(subtitle), str(video), kind, utcnow()))
         return True
 
     @_locked
@@ -201,6 +204,21 @@ class SyncLedger:
         """Subtitles in sync that have no wording score yet, or whose wording is edited (see ``wording_due``)."""
         return [self._row(row) for row in self.db.execute(
             "SELECT * FROM subtitle_sync WHERE status IN ('in_sync','fixed') AND (wording_state IS NULL OR wording_state = 'edited') ORDER BY rowid")]
+
+    @_locked
+    def unread(self) -> list[dict]:
+        """Settled subtitles whose text this version has not looked at yet (``read`` marks them)."""
+        return [self._row(row) for row in self.db.execute(
+            "SELECT * FROM subtitle_sync WHERE text_pass<? AND status IN ('in_sync','fixed','replaced','review','attention') ORDER BY rowid", (TEXT_PASS,))]
+
+    @_locked
+    def read(self, subtitle: str, again: bool) -> None:
+        """Looked at; ``again``: there is something to put right, so it is checked again (once)."""
+        with self.db:
+            self.db.execute("UPDATE subtitle_sync SET text_pass=? WHERE subtitle=?", (TEXT_PASS, subtitle))
+            if again:
+                self.db.execute("UPDATE subtitle_sync SET status='pending',wording_state=NULL,wording=NULL,failures=0,updated_at=? WHERE subtitle=?",
+                                (utcnow(), subtitle))
 
     @_locked
     def listing(self, status: str | None = None, limit: int = 50, offset: int = 0, search: str | None = None,

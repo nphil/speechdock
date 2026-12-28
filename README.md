@@ -244,6 +244,12 @@ curl -X POST -H 'Content-Type: application/json' -d '{"subtitle":"/plex-media/tv
   https://speechdock.nateshome.net/api/subtitles/sync/undo
 ```
 
+### Subtitles typed in capitals
+
+Broadcast captions are often typed in capitals. In *Check and fix* mode such a file is first written in ordinary capitalisation (`speechdock/sync/casing.py`): sentences from the punctuation, names and acronyms from the video's own English track, the show's other subtitles and the rest of the library (`sync-lexicon.json` in the data folder, learned again every 30 days). Broken apostrophes and sentences stuck together are mended, also in files with ordinary text. Only letter case and punctuation change, never words or times, and Undo restores the original. The six-hourly scan looks once at every subtitle checked by an earlier version and queues the ones this can put right.
+
+A subtitle slightly out of step that no shift, stretch or cut puts right gets every line placed where it is heard. If that does not check out either, the video's own English subtitle takes its place when it is in sync.
+
 ## Subtitle wording
 
 Timing is only half of a good subtitle. Subtitlers trim fillers and false starts, and some skip whole phrases. Every English subtitle checked in *text* mode (English audio) also gets a **wording score**: the share of the clearly spoken words that the subtitle contains, in order (*heard*), and the share of the subtitle's words that were not heard (*extra*). It is measured on the same spots as the sync check, counting only the stretch between the first and last line found in each. The **Subtitles** page shows it per subtitle and has an **Edited wording** count and filter; the API returns `wording_state` and `wording` on every item.

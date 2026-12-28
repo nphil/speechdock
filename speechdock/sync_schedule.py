@@ -16,10 +16,11 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from . import plex
+from . import plex, tidy
 from .captions import media
 from .captions.ledger import Ledger
 from .jobs import QueueFull
+from .sync import casing
 from .sync_ledger import SyncLedger, wording_due
 from .tidy import VIDEO_EXT
 
@@ -209,9 +210,25 @@ class SyncScheduler:
                     queued += self.ledger.see(video, subtitle, kind)
             return {"videos": len(found), "subtitles": len(present), "pending": queued, "removed": self.ledger.forget_missing(present)}
         result = await asyncio.to_thread(register)
+        if self.store.get_settings()["subtitle_sync"] == "fix":
+            result["pending"] += await asyncio.to_thread(self.look_at_text)
         self._scanned = time.monotonic()
         self.last_scan = {"at": self.clock().isoformat(timespec="seconds"), **result}
         return self.last_scan
+
+    def look_at_text(self) -> int:
+        """Queue the settled subtitles this version can put right: ones typed in capitals, and ones kept slightly off
+        because no re-timing worked (the video's own track can stand in now). Each is looked at once; the files are small."""
+        found = 0
+        for row in self.ledger.unread():
+            try:
+                again = casing.typed_in_capitals(tidy.parse_srt(tidy.decode(Path(row["subtitle"]).read_bytes())))
+            except (OSError, ValueError):
+                continue
+            again = again or (row["status"] == "attention" and "Slightly off" in row["detail"])
+            self.ledger.read(row["subtitle"], again)
+            found += again
+        return found
 
     async def rank(self) -> Ranking | None:
         entries = await self.ranking_source()

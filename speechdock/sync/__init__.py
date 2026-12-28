@@ -142,11 +142,12 @@ async def repair(video: Path, subtitle: Path, verdict: SyncVerdict, *, audio: di
 async def match_wording(video: Path, subtitle: Path, verdict: SyncVerdict, *, audio: dict, second_model: str,
                         bar: float = wording.DEFAULT_BAR, duration: float | None = None,
                         progress: Callable[[float], Awaitable[None] | None] | None = None, speech: Speech | None = None,
-                        config: Config | None = None) -> wording.Outcome:
+                        config: Config | None = None, tracks=None) -> wording.Outcome:
     """Merge what two speech models agree was said into an in-sync English subtitle (``wording.match``).
 
-    ``verdict`` is a text-mode check of ``subtitle`` (its recorded clips are the evidence). Nothing is written."""
+    ``verdict`` is a text-mode check of ``subtitle`` (its recorded clips are the evidence); ``tracks`` gives the
+    video's own English tracks when the caller has them already. Nothing is written."""
     async def reporting(fraction: float) -> None:
         await _report(progress, fraction)
     return await wording.match(video, subtitle, verdict, audio=audio, speech=_services(speech), second_model=second_model,
-                               bar=bar, config=config, duration=duration, progress=reporting)
+                               bar=bar, config=config, duration=duration, progress=reporting, tracks=tracks)

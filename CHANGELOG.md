@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.10.0 — 2026-12-27
+
+- **Subtitles typed in capitals become ordinary text.** Old broadcast captions ("YOU KNOW WHAT?") are rewritten in ordinary capitalisation: sentences, names, acronyms. How a word is written comes from the video's own English track, the show's other subtitles and the rest of the library (learned once a month, on the server). Skipped words that had been put into such files in small letters no longer stand out. Words, their order and cue times never change, and Undo restores the original.
+- Broken apostrophes ("DON ́T", "IT´S"), a small L misread for a capital I, and sentences stuck together ("UNDERSTAND?I can") are mended. The word matching now understands those lines, so more skipped words are found.
+- In other subtitles, a sentence that begins small ("Okay. fine") and a small word capitalised inside one ("So You're saying") are mended when the subtitle is checked.
+- **A slightly mistimed subtitle no longer stays as it is.** When a shift, stretch or cut does not check out, every line is placed where it is heard; when that fails too, the video's own English subtitle takes its place if it is in sync. Only then is Bazarr asked or the subtitle listed for attention.
+- Subtitles checked by earlier versions are looked at once and queued again when they are typed in capitals or were kept slightly off (only when *Subtitle sync* is on *Fix*).
+
 ## 0.9.1 — 2026-12-12
 
 - **Audio pruning handles MP4 files.** An MP4 or M4V download with audio in unwanted languages now loses those tracks the same safe way a Matroska file does (stream copy with ffmpeg, checked before it replaces the original). A file with nothing to remove is left alone whatever its container, so MP4 downloads no longer raise "Only Matroska (.mkv) files are pruned" alerts. Other containers that do need tracks removed are still refused, with a clearer message.

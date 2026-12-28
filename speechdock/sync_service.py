@@ -34,11 +34,14 @@ from .captions.subtitles import parse_subtitle
 from .jobs import QueueFull
 from .languages import LANGUAGES, normalize_language
 from .sync_ledger import STATUSES, WORDING_STATES, SyncLedger, wording_due
-from .sync_schedule import eligible, in_window
+from .sync_schedule import eligible, in_window, scan_library
+from .sync import casing
 from .sync.measure import NOTICEABLE
 from .watch import Library, sources
 
 log = logging.getLogger("speechdock.sync")
+LEXICON_DAYS = 30  # how the library writes its words is learned again after this long
+SHOW_FILES = 40  # other subtitles of the show read for its names
 FIXABLE = ("offset", "drift", "cut", "messy")
 REPLACE_FROM_SECONDS = 1.0  # a subtitle is only thrown away (Bazarr, generated) when it is wrong or this far off
 
@@ -195,6 +198,8 @@ class Run:
         self.scoring = True
         self.speech = None
         self.part = (0.0, 1.0)
+        self._own: list[tuple[int, str, bytes]] | None = None  # the video's own English text tracks, once read
+        self.latest = None  # the check of a subtitle that took the place of the one the job began with
 
     # ------------------------------------------------------------------ calls into the checker
     def _kw(self, kind: str = "orig", anime: bool | None = None) -> dict:
@@ -315,6 +320,62 @@ class Run:
                            wording_state=wording[0], wording=wording[1])
         return self.item(subtitle, kind, status, detail, verdict, actions, wording=wording)
 
+    # ------------------------------------------------------------------ ordinary capitalisation
+    async def own_tracks(self, _video: Path | None = None) -> list[tuple[int, str, bytes]]:
+        """The video's own English dialogue tracks. The whole file is read for them, so once per job."""
+        if self._own is None:
+            from .sync.wording import _embedded
+            self._own = await _embedded(self.video)
+        return self._own
+
+    async def library_words(self) -> casing.Lexicon:
+        """How the library's subtitles write each word; learned again every ``LEXICON_DAYS`` days."""
+        path = self.data_dir / "sync-lexicon.json"
+
+        def load() -> casing.Lexicon:
+            try:
+                if time.time() - path.stat().st_mtime < LEXICON_DAYS * 86400:
+                    return casing.Lexicon.load(path)
+            except (OSError, ValueError):
+                pass
+            files = [subtitle for _, subs in scan_library(list(media.media_roots().values())) for subtitle, _ in subs]
+            learned = casing.Lexicon.of_files(files)
+            learned.save(path)
+            return learned
+        return await asyncio.to_thread(load)
+
+    async def plain_case(self, subtitle: Path, actions: list[str]) -> bool:
+        """Give a subtitle typed in capitals ordinary capitalisation, and mend small slips in any other. Returns
+        whether the file was written."""
+        if subtitle.suffix.lower() != ".srt" or not os.access(subtitle.parent, os.W_OK | os.X_OK):
+            return False
+        cues = await asyncio.to_thread(lambda: tidy.parse_srt(tidy.decode(subtitle.read_bytes())))
+        if casing.typed_in_capitals(cues):
+            tracks = []
+            for _, kind, data in await self.own_tracks():
+                own = tidy.collapse(tidy.parse_file(data, kind))
+                if not casing.typed_in_capitals(own):
+                    tracks.append(own)
+            library = await self.library_words()
+
+            def work() -> list[tidy.Cue]:
+                show = self.video.parent.parent if self.video.parent.name.lower().startswith(("season", "specials")) else self.video.parent
+                local = casing.Lexicon.of_files((p for p in sorted(show.rglob("*.en.srt")) if p != subtitle), SHOW_FILES)
+                for own in tracks:
+                    local.add(own)
+                return casing.recase(cues, max(tracks, key=len, default=[]), local, library)
+            new, note = await asyncio.to_thread(work), "Typed in capitals: written in ordinary capitalisation."
+        else:
+            new, note = casing.touch_up(cues), "Mended capitals and apostrophes."
+        if new == cues:
+            return False
+        if not casing.words_kept(cues, new):
+            log.warning("The capitalisation of %s did not pass its own check", subtitle.name)
+            return False
+        self.journal.write(subtitle, tidy.render(new).encode("utf-8"), note)
+        actions.append(note)
+        return True
+
     # ------------------------------------------------------------------ subtitle wording
     def score(self, verdict) -> tuple[str | None, dict | None]:
         """The ledger's wording state and record for a verdict: ok at or above the bar, else edited; "" when nothing could be scored."""
@@ -340,7 +401,7 @@ class Run:
             outcome = await sync.match_wording(
                 self.video, subtitle, verdict, audio=kw["audio"], second_model=settings["wording_second_model"],
                 bar=None if self.asked else float(settings["wording_bar"]), duration=self.duration,
-                progress=self._progress, speech=kw["speech"])
+                progress=self._progress, speech=kw["speech"], tracks=self.own_tracks)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # the wording is a bonus: whatever goes wrong here must not undo the timing result
@@ -384,6 +445,9 @@ class Run:
                                    "reference confirms it, so nothing was changed.")
 
     async def one(self, subtitle: Path, kind: str, stored: dict | None) -> dict:
+        actions: list[str] = []
+        cased = (self.fix or self.merge) and await self.plain_case(subtitle, actions)
+        self.latest = None
         if stored is not None:
             verdict = verdict_from(stored["verdict"])  # found out of sync while only reporting; now it is to be fixed
         else:
@@ -391,26 +455,27 @@ class Run:
         verdict = self.confirm_timing(subtitle, verdict)  # small files; the caption ledger is used from this thread
         data = verdict.as_dict()
         if verdict.kind == "in_sync":
-            actions: list[str] = []
             wording, wrote = self.score(verdict), False
             if self.merge:
                 state, record, wrote = await self.merge_wording(subtitle, kind, verdict, actions)
                 wording = (state, record)
-            return await asyncio.to_thread(self.done, subtitle, kind, "in_sync", verdict.detail, data, actions, changed=wrote, wording=wording)
+            return await asyncio.to_thread(self.done, subtitle, kind, "in_sync", verdict.detail, data, actions, changed=wrote or cased, wording=wording)
         if verdict.kind == "review":
-            return await asyncio.to_thread(self.done, subtitle, kind, "review", verdict.detail, data, [])
+            return await asyncio.to_thread(self.done, subtitle, kind, "review", verdict.detail, data, actions, changed=cased)
         if not self.fix:
-            return await asyncio.to_thread(self.done, subtitle, kind, "out_of_sync", verdict.detail, data, [])
-        actions: list[str] = []
+            return await asyncio.to_thread(self.done, subtitle, kind, "out_of_sync", verdict.detail, data, actions, changed=cased)
         try:
             status, detail = await self.fix_one(subtitle, kind, verdict, actions)
         except Attention as exc:
-            return await asyncio.to_thread(self.done, subtitle, kind, "attention", f"{verdict.detail} {exc}".strip(), data, actions)
+            return await asyncio.to_thread(self.done, subtitle, kind, "attention", f"{verdict.detail} {exc}".strip(), data, actions, changed=cased)
         except Retry as exc:
-            self.ledger.record(self.video, subtitle, kind, "pending", str(exc), verdict=data, actions=actions, job_id=self.job["id"] if exc.changed else None)
+            self.ledger.record(self.video, subtitle, kind, "pending", str(exc), verdict=data, actions=actions, job_id=self.job["id"] if exc.changed or cased else None)
             return self.item(subtitle, kind, "pending", str(exc), data, actions)
-        wording = self.score(verdict) if status == "fixed" else (None, None)
-        if status == "fixed" and self.merge:
+        if self.latest is not None:
+            verdict, data = self.latest, self.latest.as_dict()
+        settled = status == "fixed" or self.latest is not None
+        wording = self.score(verdict) if settled else (None, None)
+        if settled and self.merge:
             state, record, _ = await self.merge_wording(subtitle, kind, verdict, actions)
             wording = (state, record)
         return await asyncio.to_thread(self.done, subtitle, kind, status, detail, data, actions, changed=True, wording=wording)
@@ -442,8 +507,16 @@ class Run:
                 actions.append(f"Re-timed ({fixed.method}): {fixed.detail}")
                 return "fixed", fixed.detail
             actions.append(f"Re-timing did not work: {fixed.detail}")
+            if verdict.mode == "text" and verdict.kind != "messy":  # no single rule fits: place every line where it is heard
+                fixed = await self.repair(subtitle, dataclasses.replace(verdict, kind="messy"), kind)
+                if fixed.srt and fixed.verified and fixed.verified.kind == "in_sync":
+                    self.journal.write(subtitle, fixed.srt.encode("utf-8"), f"re-timed ({fixed.method}): {verdict.detail}")
+                    actions.append(f"Re-timed ({fixed.method}): {fixed.detail}")
+                    return "fixed", fixed.detail
         if kind != "orig":
             raise Attention("It could not be re-timed, and this subtitle is not one SpeechDock replaces.")
+        if self.audio_lang == "en" and (own := await self.from_video(subtitle, actions)):
+            return "replaced", own
         if not badly_off(verdict):
             raise Attention("Slightly off, and re-timing did not check out, so the subtitle was kept as it is "
                             "rather than replaced.")
@@ -456,6 +529,27 @@ class Run:
         if self.audio_lang == "en":
             raise Attention("No better subtitle was found.")
         raise Attention("No better subtitle was found, and SpeechDock does not translate foreign speech.")
+
+    async def from_video(self, subtitle: Path, actions: list[str]) -> str | None:
+        """Use the video's own English track in place of a subtitle that cannot be re-timed: it was made for this
+        very video. The one holding the most of what was said wins; words it skipped are put back afterwards."""
+        best = None
+        for index, kind, data in await self.own_tracks():
+            cues = tidy.collapse(tidy.parse_file(data, kind))
+            if not tidy.coverage_ok(cues, self.duration):
+                continue
+            with tempfile.TemporaryDirectory(prefix="speechdock-own-", dir=self._workdir()) as tmp:
+                copy = Path(tmp) / subtitle.name
+                copy.write_text(tidy.render(cues), "utf-8")
+                verdict = await self.check(copy)
+            if verdict.kind == "in_sync" and verdict.wording and (best is None or verdict.wording["heard"] > best[0].wording["heard"]):
+                best = verdict, index, cues
+        if best is None:
+            return None
+        self.latest, index, cues = best
+        self.journal.write(subtitle, tidy.render(cues).encode("utf-8"), f"replaced by the video's own English subtitle (track {index})")
+        actions.append(f"Replaced by the video's own English subtitle (track {index}). {self.latest.detail}")
+        return f"The video's own English subtitle is used. {self.latest.detail}"
 
     async def generate(self, subtitle: Path, actions: list[str]) -> None:
         """Write a subtitle from the English audio (the caption pipeline), with names taken from the old one."""
